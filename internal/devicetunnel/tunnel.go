@@ -34,10 +34,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/misakano7545/capy2api-panel/internal/netutil"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // DefaultURL is Capy's production tunnel endpoint.
@@ -50,6 +54,12 @@ const ContractVersion = 2
 type Options struct {
 	// URL overrides DefaultURL (tests).
 	URL string
+	// UID is the owning account; the proxy pool uses it to pick this tunnel's
+	// exit (the tunnel handshake carries the device token, not a session JWT).
+	UID string
+	// ProxyPool routes the WebSocket handshake through the account's proxy
+	// binding. nil = direct.
+	ProxyPool *proxypool.Manager
 	// DeviceID and Token come from device enrollment.
 	DeviceID string
 	Token    string
@@ -214,8 +224,14 @@ func (r *Runtime) serveOnce(ctx context.Context) error {
 	// here forever and the device would stay silently offline.
 	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	httpClient := &http.Client{Transport: netutil.NewTransport(30 * time.Second)}
+	if r.opts.ProxyPool != nil && r.opts.UID != "" {
+		httpClient = r.opts.ProxyPool.WrapClient(httpClient)
+		dialCtx = proxypool.WithUID(dialCtx, r.opts.UID)
+	}
 	conn, resp, err := websocket.Dial(dialCtx, r.opts.URL, &websocket.DialOptions{
 		HTTPHeader: hdr,
+		HTTPClient: httpClient,
 	})
 	if err != nil {
 		if resp != nil {

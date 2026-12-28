@@ -24,6 +24,7 @@ import (
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/devicetunnel"
 	"github.com/misakano7545/capy2api-panel/internal/pool"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/publicapi"
 	"github.com/misakano7545/capy2api-panel/internal/reqlog"
 	"github.com/misakano7545/capy2api-panel/internal/store"
@@ -78,6 +79,9 @@ type Deps struct {
 	ClientCache ClientCacheAdmin
 	// Version is the build/release version shown in the sidebar. Optional.
 	Version string
+	// ProxyPool is the operator's proxy pool. Optional: nil hides the proxy
+	// view and every proxy endpoint answers 501.
+	ProxyPool *proxypool.Manager
 }
 
 // ClientCacheAdmin drops cached public-API clients when an account is removed
@@ -94,6 +98,10 @@ type Panel struct {
 	// saveMu serializes config/key mutations with their persistence so two
 	// concurrent panel saves cannot interleave or roll back each other.
 	saveMu sync.Mutex
+	// proxyAccountMu serializes account proxy-binding writes against each other
+	// and against account removal, so a binding cannot be resurrected after the
+	// account was deleted.
+	proxyAccountMu sync.Mutex
 }
 
 // New builds a Panel.
@@ -132,6 +140,8 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /panel/api/keys", p.guard(p.getKeys))
 	mux.HandleFunc("POST /panel/api/keys", p.guard(p.saveKeys))
+
+	p.proxyRoutes(mux)
 }
 
 // guard enforces the bearer key with a constant-time comparison.
@@ -316,6 +326,9 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	if p.d.Tunnels != nil {
 		overview["worktrees"] = p.d.Tunnels.WorktreeStats()
 	}
+	if p.d.ProxyPool != nil {
+		overview["proxy_pool"] = p.proxySnapshot()
+	}
 	if p.d.Status != nil {
 		overview["server"] = p.d.Status.StatusSnapshot()
 	}
@@ -333,6 +346,7 @@ func (p *Panel) freeModels(ctx context.Context) ([]upstream.FreeModel, error) {
 	}
 	defer l.Release()
 	acc := l.Acc
+	ctx = proxypool.WithUID(ctx, acc.UID)
 	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
 		return nil, err
@@ -387,9 +401,12 @@ func (p *Panel) usage(w http.ResponseWriter, r *http.Request) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(proxypool.WithUID(r.Context(), row.UID), 20*time.Second)
 			defer cancel()
 			cli := publicapi.New(p.d.Cfg, key)
+			if p.d.ProxyPool != nil {
+				cli.SetProxyPool(p.d.ProxyPool)
+			}
 
 			// Keep whichever call succeeded: usage and balance come from
 			// different tables, and one being unavailable should not blank both.
@@ -515,6 +532,11 @@ func (p *Panel) importAccount(w http.ResponseWriter, r *http.Request) {
 // profile fields the caller could not know. A credential that fails here is
 // rejected rather than stored, so the panel never shows a dead account as fine.
 func (p *Panel) enrich(ctx context.Context, acc *store.Account) (*store.Account, error) {
+	// 登录流程里 enrich 发生在绑定落盘之前：此时保持登录时钉住的节点
+	// （有 pin 就不按 uid 选路），免得「从 A 登录、验证请求却从 B 出口发出」。
+	if proxypool.PinnedProxy(ctx) == "" {
+		ctx = proxypool.WithUID(ctx, acc.UID)
+	}
 	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
 		return nil, err
@@ -629,7 +651,7 @@ func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", "no such account")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(proxypool.WithUID(r.Context(), acc.UID), 45*time.Second)
 	defer cancel()
 
 	started := time.Now()
@@ -719,6 +741,14 @@ func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) removeAccount(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	p.proxyAccountMu.Lock()
+	defer p.proxyAccountMu.Unlock()
+	if p.d.ProxyPool != nil {
+		// Drop the binding first: a leftover binding would apply again if the
+		// same uid is ever added back, and it would keep the node "bound" in
+		// the panel so it cannot be deleted.
+		_ = p.d.ProxyPool.Unbind(uid)
+	}
 	acc, _ := p.d.Store.Get(uid)
 	if err := p.d.Store.Delete(uid); err != nil {
 		fail(w, http.StatusInternalServerError, "delete_failed", err.Error())
@@ -748,7 +778,7 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", "no such account")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), deviceEnrollHTTPTimeout)
+	ctx, cancel := context.WithTimeout(proxypool.WithUID(r.Context(), acc.UID), deviceEnrollHTTPTimeout)
 	defer cancel()
 
 	info, err := p.enrollDevice(ctx, acc, r.URL.Query().Get("name"))

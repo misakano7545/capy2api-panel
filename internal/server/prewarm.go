@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
 )
@@ -98,7 +99,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 		delete(s.pwCreating, key)
 		s.pwMu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 42*time.Second)
+	ctx, cancel := context.WithTimeout(proxypool.WithUID(context.Background(), acc.UID), 42*time.Second)
 	defer cancel()
 
 	jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, "", model, "capy2api prewarm")

@@ -16,6 +16,7 @@ import (
 
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/netutil"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // Client talks to api.capy.ai/api/v1 with an org API key.
@@ -40,6 +41,16 @@ func New(cfg *config.Config, apiKey string) *Client {
 			Transport: netutil.NewTransport(0),
 		},
 	}
+}
+
+// SetProxyPool routes this client's requests through the proxy pool, using the
+// account uid carried in each request context (the public API key is not a JWT,
+// so there is no sub claim to fall back to). nil leaves the client direct.
+func (c *Client) SetProxyPool(m *proxypool.Manager) {
+	if m == nil || c == nil {
+		return
+	}
+	c.http = m.WrapClient(c.http)
 }
 
 // CloseIdleConnections releases the client's cached transport connections so

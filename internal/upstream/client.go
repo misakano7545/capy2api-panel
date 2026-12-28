@@ -32,6 +32,7 @@ import (
 
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/netutil"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // Client dials api.capy.ai with a bearer session JWT.
@@ -58,6 +59,16 @@ func NewClient(cfg *config.Config) *Client {
 			Transport: netutil.NewTransport(cfg.Upstream.HeaderTimeout.Std()),
 		},
 	}
+}
+
+// SetProxyPool routes outbound business-API requests through the proxy pool.
+// Each request picks its exit from the account binding (context uid, or the
+// sub claim of the Clerk session JWT it carries). nil leaves the client direct.
+func (c *Client) SetProxyPool(m *proxypool.Manager) {
+	if m == nil {
+		return
+	}
+	c.http = m.WrapClient(c.http)
 }
 
 // randomHex returns n random bytes hex-encoded (2n characters).

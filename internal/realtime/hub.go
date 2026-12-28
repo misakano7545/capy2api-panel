@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // ErrHubClosed is returned once a Hub has been shut down.
@@ -78,6 +80,11 @@ func (s *hubSub) Cancel() { s.hub.unsubscribe(s) }
 type Hub struct {
 	url   string
 	token func(context.Context) (string, error)
+
+	// pool / uid route the socket handshake through the account's proxy
+	// binding (nil pool = direct). Set once at creation via the setters.
+	pool    *proxypool.Manager
+	account string
 
 	dialMu sync.Mutex
 
@@ -324,6 +331,21 @@ func NewHub(url string, token func(context.Context) (string, error)) *Hub {
 	}
 }
 
+// SetProxyPool attaches the proxy pool used for the socket handshake.
+func (h *Hub) SetProxyPool(m *proxypool.Manager) {
+	h.mu.Lock()
+	h.pool = m
+	h.mu.Unlock()
+}
+
+// SetAccountUID names the account this hub belongs to; the proxy pool uses it
+// to pick the account's exit (the socket handshake carries no JWT of its own).
+func (h *Hub) SetAccountUID(uid string) {
+	h.mu.Lock()
+	h.account = uid
+	h.mu.Unlock()
+}
+
 // Subscribe ensures jamID is subscribed on the shared socket and returns a
 // stream for its deltas. The subscribe ack is awaited so callers can safely
 // post a message right after Subscribe returns without losing early deltas.
@@ -537,7 +559,11 @@ func (h *Hub) ensureConn(ctx context.Context) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("realtime token: %w", err)
 	}
-	c, err = Dial(ctx, h.url, jwt)
+	h.mu.Lock()
+	pool, uid := h.pool, h.account
+	h.mu.Unlock()
+	dialCtx := proxypool.WithUID(ctx, uid)
+	c, err = Dial(dialCtx, h.url, jwt, pool)
 	if err != nil {
 		return nil, err
 	}

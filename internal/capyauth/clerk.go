@@ -36,6 +36,7 @@ import (
 
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/netutil"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // Manager refreshes session JWTs, single-flight per account.
@@ -66,6 +67,16 @@ func NewManager(cfg *config.Config) *Manager {
 		inflight:   map[string]*sync.Mutex{},
 		refreshing: map[string]bool{},
 	}
+}
+
+// SetProxyPool routes Clerk traffic through the proxy pool. Token exchange
+// follows the account uid in the request context; sign-in calls follow a node
+// pinned into the context (see proxypool.WithPinnedProxy). nil = direct.
+func (m *Manager) SetProxyPool(p *proxypool.Manager) {
+	if p == nil {
+		return
+	}
+	m.client = p.WrapClient(m.client)
 }
 
 // Clerk session JWTs expire in about 60 seconds, so cache freshness must be a
@@ -147,7 +158,7 @@ func (m *Manager) ensure(ctx context.Context, uid, sessionID, clientJWT string, 
 	}
 	m.mu.Unlock()
 
-	jwt, exp, err := m.fetch(ctx, sessionID, clientJWT)
+	jwt, exp, err := m.fetch(proxypool.WithUID(ctx, uid), sessionID, clientJWT)
 	if err != nil {
 		return "", err
 	}

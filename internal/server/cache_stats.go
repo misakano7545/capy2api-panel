@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/reqlog"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
@@ -296,7 +297,7 @@ func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqI
 		if s.cacheCollectorSem != nil {
 			defer func() { <-s.cacheCollectorSem }()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(proxypool.WithUID(context.Background(), uid), 8*time.Second)
 		defer cancel()
 		var usage *upstream.Usage
 		var evErr error

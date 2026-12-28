@@ -13,17 +13,14 @@
   ],
   "auth_dir": "./auths",
   "data_dir": "./data",
-
   "server": {
     "read_timeout": "300s"
   },
-
   "clerk": {
     "frontend_api": "https://clerk.capy.ai",
     "publishable_key": "pk_live_Y2xlcmsuY2FweS5haSQ",
     "origin": "capy://app"
   },
-
   "api": {
     "base": "https://api.capy.ai",
     "prefix": "/app",
@@ -33,7 +30,6 @@
     "client_features": "message-edit,visual,ads-models",
     "timezone": "Asia/Shanghai"
   },
-
   "pool": {
     "strategy": "weighted_random",
     "max_in_flight": 2,
@@ -44,7 +40,6 @@
     "session_max": 2000,
     "adaptive": true
   },
-
   "upstream": {
     "timeout": "300s",
     "header_timeout": "30s",
@@ -66,20 +61,20 @@
     "compact_warn_tokens": 200000,
     "cache_metrics": true
   },
-
   "models": {
     "ads_only": true,
     "allow": [],
     "hidden": [],
     "allow_unknown": false
   },
-
+  "proxy": {
+    "exit_lookup": true
+  },
   "log": {
     "archive": false,
     "retention_days": 7,
     "max_mb": 64
   },
-
   "realtime": {
     "enabled": true,
     "url": "wss://realtime-production.cloud.capy.ai/realtime",
@@ -87,9 +82,10 @@
     "subscribe_wait": "800ms",
     "unsubscribe_delay": "5m",
     "keepalive_interval": "30s",
-    "terminal_only_models": ["deepseek/"]
+    "terminal_only_models": [
+      "deepseek/"
+    ]
   },
-
   "device_tunnel": {
     "enabled": false,
     "allow_bash": false,

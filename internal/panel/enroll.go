@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/capy2api-panel/internal/devicetunnel"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
 )
@@ -41,6 +42,7 @@ func (p *Panel) enrollDevice(ctx context.Context, acc *store.Account, requestedN
 	if acc == nil {
 		return nil, enrollErr(http.StatusBadRequest, "no_account", "account is required")
 	}
+	ctx = proxypool.WithUID(ctx, acc.UID)
 	if acc.DefaultOrg() == "" {
 		return nil, enrollErr(http.StatusBadRequest, "no_org", "account has no organization")
 	}

@@ -10,7 +10,7 @@ const LS_NAV_COLLAPSED = 'capy2api.navCollapsed';
 const $ = (id) => document.getElementById(id);
 const TITLES = {
   accounts: '账号池', usage: '用量', models: '模型与路由', agents: '客户端接入',
-  requests: '运行指标', logs: '运行日志', config: '配置',
+  requests: '运行指标', logs: '运行日志', proxies: '代理池', config: '配置',
 };
 
 let theme = 'auto';
@@ -27,6 +27,8 @@ let keysData = [];
 let keysWritable = false;
 let editKeyIndex = -1;
 let booted = false;
+/* 代理池（WB 面板同款）：本页与账号行下拉共用同一份快照 */
+let proxyData = null, proxyPage = 1, proxyLoading = false, proxyEditID = null, proxySettingsDirty = false, proxyRegion = '';
 
 /* ── 主题（三态：跟随系统 → 浅色 → 深色） ─────────────────────────── */
 function effTheme() {
@@ -126,6 +128,13 @@ function hhmmss(iso) {
   if (isNaN(d)) return '—';
   const p = (n) => String(n).padStart(2, '0');
   return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function fmtLocalDateTime(v) {
+  const d = new Date(v);
+  if (isNaN(d)) return '—';
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+    p(d.getHours()) + ':' + p(d.getMinutes());
 }
 function pct(v) {
   const n = Number(v);
@@ -238,6 +247,7 @@ function go(v) {
   if (v === 'agents') renderAgents();
   if (v === 'requests') loadMetrics(true);
   if (v === 'logs') loadLogs().catch((e) => { if (e.status !== 401) toast(e.message, 'err'); });
+  if (v === 'proxies') loadProxies().catch((e) => { if (e.status !== 401) toast(e.message, 'err'); });
   if (v === 'config') loadConfig().catch((e) => { if (e.status !== 401) toast(e.message, 'err'); });
 }
 document.querySelectorAll('.nav a').forEach(a => {
@@ -295,10 +305,17 @@ function renderOverview() {
   $('navPool').textContent = accts.length + ' 账号 · ' + healthy + ' 可用';
   $('accNote').textContent = sm.free_at ? '模型缓存 ' + hhmmss(sm.free_at) + ' 刷新' : '模型尚未刷新';
   $('accListNote').textContent = accts.length ? accts.length + ' 个账号' : '';
+  if (o.proxy_pool) {
+    proxyData = o.proxy_pool;
+    fillAddProxyOptions();
+    if (view === 'proxies') renderProxies();
+  }
   renderAccountRows(accts);
 }
 function renderAccountRows(accts) {
   const body = $('accBody');
+  // 账号行上的代理下拉正被操作时不重建表格：5 秒轮询会把下拉换掉、焦点丢失。
+  if (document.activeElement && document.activeElement.matches && document.activeElement.matches('[data-proxy-uid]')) return;
   if (!accts.length) {
     setHTML(body, '<tr><td colspan="8"><div class="empty"><div class="big">还没有账号</div>' +
       '点右上角「添加账号」：密码登录、粘贴凭证或从本机 Capy profile 导入</div></td></tr>');
@@ -334,7 +351,7 @@ function renderAccountRows(accts) {
     return '<tr class="' + rowCls + '">' +
       '<td class="mark"><i></i></td>' +
       '<td class="who"><div class="nm"><span class="nm-name" title="' + esc(a.uid) + '">' + esc(name) + '</span></div>' +
-        '<div class="id">' + esc(sub) + '</div></td>' +
+        '<div class="id">' + esc(sub) + '</div>' + accountProxyHTML(a.uid) + '</td>' +
       '<td>' + dev + warns + '</td>' +
       '<td>' + tags + lastErr + '</td>' +
       '<td class="num">' + esc(reqs) + '</td>' +
@@ -403,6 +420,8 @@ function addTabSet(tab) {
     b.hidden = b.dataset.for !== tab;
   });
   $('btnVerifyCode').hidden = !(tab === 'code' && loginID);
+  $('addProxyRow').hidden = !(tab === 'pwd' || tab === 'code');
+  fillAddProxyOptions();
   addState('', '', true);
 }
 document.querySelectorAll('#addTabs .tab').forEach(t => { t.onclick = () => addTabSet(t.dataset.tab); });
@@ -424,9 +443,9 @@ $('btnPwdLogin').onclick = async () => {
   if (!email || !password) { addState('err', '请填写邮箱和密码'); return; }
   addState('busy');
   try {
-    const r = await api('/panel/api/login/password', { method: 'POST', body: { email, password } });
+    const r = await api('/panel/api/login/password', { method: 'POST', body: { email, password, proxy: $('addProxy').value } });
     $('loginPassword').value = '';
-    addDone('已添加 ' + (r.email || r.uid) + (r.device_id ? ' · 设备 ' + shortId(r.device_id) : ''));
+    addDone('已添加 ' + (r.email || r.uid) + (r.device_id ? ' · 设备 ' + shortId(r.device_id) : '') + (r.proxy ? ' · 出口 ' + r.proxy : ''));
   } catch (e) {
     addState('err', e.message);
   }
@@ -436,7 +455,7 @@ $('btnSendCode').onclick = async () => {
   if (!email) { addState('err', '请填写邮箱'); return; }
   addState('busy');
   try {
-    const r = await api('/panel/api/login/start', { method: 'POST', body: { email } });
+    const r = await api('/panel/api/login/start', { method: 'POST', body: { email, proxy: $('addProxy').value } });
     loginID = r.login_id;
     $('btnVerifyCode').hidden = false;
     addState('ok', r.hint || '验证码已发送');
@@ -453,7 +472,7 @@ $('btnVerifyCode').onclick = async () => {
     const r = await api('/panel/api/login/verify', { method: 'POST', body: { login_id: loginID, code } });
     loginID = '';
     $('loginCode').value = '';
-    addDone('已添加 ' + (r.email || r.uid) + (r.device_id ? ' · 设备 ' + shortId(r.device_id) : ''));
+    addDone('已添加 ' + (r.email || r.uid) + (r.device_id ? ' · 设备 ' + shortId(r.device_id) : '') + (r.proxy ? ' · 出口 ' + r.proxy : ''));
   } catch (e) {
     addState('err', e.message);
   }
@@ -890,6 +909,338 @@ $('keysBody').addEventListener('click', async (e) => {
   }
 });
 
+
+/* ── 代理池（从 workbuddy2api-panel 移植，去掉 cn/global 双域默认出口） ── */
+const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
+
+// proxyExitText 出口画像的一行描述（IP · 国家 地区 城市 住宅/机房 · ISP）。空画像返回空串。
+function proxyExitText(p) {
+  const e = p && p.exit;
+  if (!e || !e.ip) return '';
+  const kind = ({ residential: '住宅', datacenter: '机房' })[e.ip_type] || '';
+  const where = [e.country, e.region, e.city].filter(Boolean).join(' ');
+  return ['出口 ' + e.ip, [where, kind].filter(Boolean).join(' '), e.isp || ''].filter(Boolean).join(' · ');
+}
+// 出口画像推导的地区分组键/显示名（后端 View 的 region_key/region_label）。
+function proxyRegionKey(p) { return (p && p.region_key) || ''; }
+function proxyRegionLabel(p) { return (p && p.region_label) || '未知地区'; }
+function proxyPerProxyCap() {
+  const n = Number(proxyData && proxyData.health && proxyData.health.max_bindings_per_proxy || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+// 可用于自动分配的节点：启用且未被判不健康（待检测也算，刚导入/重启时还没探测完）。
+function proxyUsable(p) { return !!p && p.enabled && p.status !== 'unhealthy'; }
+function proxyGroups(list) {
+  const map = new Map();
+  for (const p of (list || [])) {
+    const key = proxyRegionKey(p);
+    let g = map.get(key);
+    if (!g) { g = { key, label: proxyRegionLabel(p), proxies: [] }; map.set(key, g); }
+    g.proxies.push(p);
+  }
+  return [...map.values()].sort((a, b) => {
+    if (!!a.key !== !!b.key) return a.key ? -1 : 1;  // 未知地区排最后
+    return a.label.localeCompare(b.label, 'zh-Hans-CN');
+  });
+}
+function proxyGroupFreeCount(g, cap) {
+  return g.proxies.filter(p => proxyUsable(p) && (!cap || Number(p.bound_count || 0) < cap)).length;
+}
+// proxyChoiceOptionsHtml 按地区分组的 <optgroup> 选项。
+function proxyChoiceOptionsHtml(list) {
+  const groups = proxyGroups(list), cap = proxyPerProxyCap();
+  const auto = groups.filter(g => g.key && proxyGroupFreeCount(g, cap) > 0).map(g =>
+    '<option value="region:' + esc(g.key) + '">固定地区 · ' + esc(g.label + '（' + proxyGroupFreeCount(g, cap) + ' 个可分配）') + '</option>').join('');
+  return (auto ? '<optgroup label="固定地区（地区内自动切换）">' + auto + '</optgroup>' : '') +
+    groups.map(g => '<optgroup label="' + esc('代理 · ' + g.label) + '">' +
+      g.proxies.map(p => '<option value="' + esc(p.id) + '">' + esc(proxyChoiceLabel(p)) + '</option>').join('') + '</optgroup>').join('');
+}
+// proxyChoiceLabel 下拉选项文案：名称 · 状态 · 出口信息（有画像时带上 IP，方便按出口选）。
+function proxyChoiceLabel(p) {
+  const st = (PROXY_STATES[p.status] || [])[1] || p.status;
+  const ex = proxyExitText(p);
+  const region = p.region_key ? p.region_label : '';
+  return p.name + (region ? ' · ' + region : '') + ' · ' + st + (ex ? ' · ' + ex : '');
+}
+// fillAddProxyOptions 填充「添加账号」弹窗的出口下拉。只列启用中的节点。
+function fillAddProxyOptions() {
+  const sel = $('addProxy');
+  if (!sel) return;
+  const cur = sel.value || 'auto';
+  const list = (Array.isArray(proxyData && proxyData.proxies) ? proxyData.proxies : []).filter(p => p.enabled);
+  sel.innerHTML = '<option value="auto">自动选择（随机可用代理）</option><option value="direct">直连</option>' +
+    proxyChoiceOptionsHtml(list);
+  sel.value = [...sel.options].some(o => o.value === cur) ? cur : 'auto';
+}
+function accountProxyHTML(uid) {
+  if (!proxyData) return '';
+  const list = Array.isArray(proxyData.proxies) ? proxyData.proxies : [];
+  const binding = (proxyData.bindings && proxyData.bindings[uid]) || { mode: 'random' };
+  if (!list.length && (!binding.mode || binding.mode === 'random')) return '';
+  const selected = binding.mode === 'fixed' ? list.find(p => p.id === binding.proxy_id) : null;
+  const current = binding.proxy_id ? list.find(p => p.id === binding.proxy_id) : null;
+  const regionKey = binding.mode === 'region' ? (binding.region || '') : '';
+  const regionGroup = regionKey ? proxyGroups(list).find(g => g.key === regionKey) : null;
+  const regionLabel = regionGroup ? regionGroup.label : (regionKey || '未知地区');
+  return '<div class="account-proxy"><select aria-label="账号代理" data-proxy-uid="' + esc(uid) + '">' +
+    '<option value="random"' + (binding.mode === 'random' ? ' selected' : '') + '>默认随机</option>' +
+    '<option value="direct"' + (binding.mode === 'direct' ? ' selected' : '') + '>直连</option>' +
+    (regionKey ? '<option selected value="region:' + esc(regionKey) + '">' + esc('固定地区 · ' + regionLabel + (current ? ' · 当前 ' + current.name : '')) + '</option>' : '') +
+    (selected ? '<option selected value="' + esc(selected.id) + '">' + esc(proxyChoiceLabel(selected) + (binding.auto ? ' · 自动分配' : '')) + '</option>' : '') +
+    '</select>' +
+    (binding.mode === 'fixed' && (!selected || selected.status !== 'healthy' || !selected.enabled) ? '<span class="proxy-binding-error">绑定代理不可用</span>' : '') +
+    (binding.mode === 'region' && (!current || current.status === 'unhealthy' || !current.enabled) ? '<span class="proxy-binding-error">' + esc(current ? '当前节点不可用，地区内自动切换中' : '地区内暂无可用代理') + '</span>' : '') +
+    '</div>';
+}
+function populateProxySelect(select) {
+  if (!proxyData) return;
+  const current = select.value;
+  select.innerHTML = '<option value="random">默认随机</option><option value="direct">直连</option>' +
+    proxyChoiceOptionsHtml(proxyData.proxies || []);
+  if (current.startsWith('region:') && ![...select.options].some(o => o.value === current)) {
+    const key = current.slice(7);
+    const g = proxyGroups(proxyData.proxies || []).find(x => x.key === key);
+    const opt = document.createElement('option');
+    opt.value = current;
+    opt.textContent = '固定地区 · ' + (g ? g.label : key) + '（当前绑定）';
+    select.insertBefore(opt, select.options[2] || null);
+  }
+  select.value = [...select.options].some(o => o.value === current) ? current : 'random';
+}
+$('accBody').addEventListener('focusin', ev => {
+  if (ev.target.matches && ev.target.matches('[data-proxy-uid]')) populateProxySelect(ev.target);
+});
+$('accBody').addEventListener('change', async ev => {
+  const select = ev.target;
+  if (!select.matches || !select.matches('[data-proxy-uid]')) return;
+  const uid = select.dataset.proxyUid, value = select.value;
+  const hadFocus = document.activeElement === select;
+  select.disabled = true;
+  try {
+    const body = value === 'random' || value === 'direct' ? { mode: value }
+      : value.startsWith('region:') ? { mode: 'region', region: value.slice(7) }
+      : { mode: 'fixed', proxy_id: value };
+    await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/proxy', { method: 'PUT', body });
+    toast(value.startsWith('region:') ? '已固定到地区代理组' : '账号代理已保存', 'ok');
+  } catch (e) { toast('保存失败：' + e.message, 'err'); }
+  finally {
+    select.disabled = false;
+    const restoreFocus = hadFocus && (document.activeElement === select || document.activeElement === document.body);
+    if (restoreFocus) select.blur();
+    await loadOverview(true);
+    if (restoreFocus) {
+      const again = [...$('accBody').querySelectorAll('[data-proxy-uid]')].find(el => el.dataset.proxyUid === uid);
+      if (again) again.focus();
+    }
+  }
+});
+
+function proxyIcon(name) {
+  const paths = {
+    check: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+    edit: '<path d="m16 3 5 5M4 20l4-1L21 6a2.1 2.1 0 0 0-3-3L5 16z"/>',
+    remove: '<path d="M3 6h18M9 6V4h6v2M5 6l1 14h12l1-14M10 10v6M14 10v6"/>',
+  };
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' + paths[name] + '</svg>';
+}
+function renderProxies() {
+  if (!proxyData) return;
+  const list = proxyData.proxies || [];
+  const groups = proxyGroups(list);
+  const groupByKey = new Map(groups.map(g => [g.key, g]));
+  const filter = $('proxyRegionFilter');
+  if (filter) {
+    filter.innerHTML = '<option value="">全部地区</option>' + groups.map(g =>
+      '<option value="' + esc(g.key || '__unknown__') + '">' + esc(g.label + '（' + g.proxies.length + '）') + '</option>').join('');
+    if (![...filter.options].some(o => o.value === proxyRegion)) proxyRegion = '';
+    filter.value = proxyRegion;
+  }
+  const ordered = groups.flatMap(g => g.proxies);
+  const visible = proxyRegion ? ordered.filter(p => proxyRegion === '__unknown__' ? !proxyRegionKey(p) : proxyRegionKey(p) === proxyRegion) : ordered;
+  const pages = Math.max(1, Math.ceil(visible.length / 25));
+  proxyPage = Math.max(1, Math.min(proxyPage, pages));
+  const healthy = list.filter(p => p.status === 'healthy').length;
+  $('proxySummary').textContent = list.length + ' 个代理 · ' + groups.length + ' 个地区 · ' + healthy + ' 个可用';
+  $('proxyPage').textContent = proxyPage + ' / ' + pages;
+  $('proxyPrev').disabled = proxyPage === 1;
+  $('proxyNext').disabled = proxyPage === pages;
+  $('proxyCheckAll').disabled = !list.length;
+  const cap = proxyPerProxyCap();
+  const rows = [];
+  let lastKey = null;
+  for (const p of visible.slice((proxyPage - 1) * 25, proxyPage * 25)) {
+    const key = proxyRegionKey(p);
+    if (key !== lastKey) {
+      lastKey = key;
+      const g = groupByKey.get(key) || { label: proxyRegionLabel(p), proxies: [p] };
+      const usable = g.proxies.filter(x => proxyUsable(x) && x.status === 'healthy').length;
+      const bound = g.proxies.reduce((sum, x) => sum + Number(x.bound_count || 0), 0);
+      rows.push('<tr class="proxy-group-head"><td colspan="9"><b>' + esc(g.label) + '</b>' +
+        '<span class="note">' + g.proxies.length + ' 个代理 · ' + usable + ' 个可用 · 已绑定 ' + bound + ' 个账号 · ' +
+        (cap ? '每代理上限 ' + cap : '每代理不限') + '</span></td></tr>');
+    }
+    const st = PROXY_STATES[p.status] || ['warn', p.status];
+    const action = (type, label, disabled = false) => '<button class="icon ghost' + (type === 'remove' ? ' danger' : '') + '" data-proxy-action="' + type + '" data-id="' + esc(p.id) + '" title="' + esc(label) + '" aria-label="' + esc(label + ' ' + p.name) + '"' + (disabled ? ' disabled' : '') + '>' + proxyIcon(type) + '</button>';
+    const exitText = proxyExitText(p);
+    const exitTitle = p.exit ? [p.exit.country_code, p.exit.asn].filter(Boolean).join(' · ') : '';
+    const exitNote = exitText
+      ? '<div class="note"' + (exitTitle ? ' title="' + esc(exitTitle) + '"' : '') + '>' + esc(exitText) + '</div>'
+      : '';
+    const bound = Number(p.bound_count || 0);
+    const capTag = cap && bound > cap ? ' <span class="tag bad">超上限</span>'
+      : (cap && bound === cap ? ' <span class="tag warn">已满</span>' : '');
+    rows.push('<tr><td class="proxy-name"><b>' + esc(p.name) + '</b><div class="note">' + esc(p.protocol.toUpperCase()) + '</div></td>' +
+      '<td class="proxy-address">' + esc(p.url) + (p.password_set ? '<div class="note">已设置密码</div>' : '') + exitNote + '</td>' +
+      '<td><span class="tag ' + st[0] + '">' + (p.checking ? '检测中' : esc(st[1])) + '</span></td>' +
+      '<td class="num">' + (p.checked_at && !p.checked_at.startsWith('0001-') ? p.latency_ms + ' ms' : '—') + '</td>' +
+      '<td class="note">' + (p.checked_at && !p.checked_at.startsWith('0001-') ? esc(fmtLocalDateTime(p.checked_at)) : '—') + '</td>' +
+      '<td class="proxy-error">' + esc(p.last_error || '—') + '</td><td class="num">' + bound + capTag + '</td>' +
+      '<td><input type="checkbox" data-proxy-toggle="' + esc(p.id) + '" aria-label="' + esc('启用 ' + p.name) + '"' + (p.enabled ? ' checked' : '') + '></td>' +
+      '<td><div class="proxy-actions">' + action('check', '检测', p.checking) + action('edit', '编辑') + action('remove', p.bound_count ? '先解除账号绑定' : '删除', p.bound_count > 0) + '</div></td></tr>');
+  }
+  setHTML($('proxyBody'), rows.length ? rows.join('') : '<tr><td colspan="9"><div class="empty">' + (proxyRegion ? '该地区没有代理' : '代理池为空') + '</div></td></tr>');
+  if (!proxySettingsDirty) {
+    const s = proxyData.health;
+    $('proxyHealthURL').value = s.url;
+    $('proxyInterval').value = s.interval_seconds;
+    $('proxyTimeout').value = s.timeout_seconds;
+    $('proxyFailures').value = s.failure_threshold;
+    $('proxySuccesses').value = s.success_threshold;
+    $('proxyMaxBindings').value = s.max_bindings_per_proxy || 0;
+    $('proxyRebindMinutes').value = s.rebind_minutes || 0;
+  }
+}
+async function loadProxies(quiet = false) {
+  if (proxyLoading) return;
+  proxyLoading = true;
+  try {
+    proxyData = await api('/panel/api/proxies');
+    renderProxies();
+    fillAddProxyOptions();
+  } catch (e) {
+    $('proxySummary').textContent = '读取失败：' + e.message;
+    if (!quiet && e.status !== 401) toast(e.message, 'err');
+  } finally { proxyLoading = false; }
+}
+$('proxyAdd').onclick = () => {
+  $('proxyImportPanel').open = true;
+  $('proxyLines').focus();
+};
+$('proxyAddWarp').onclick = async () => {
+  const button = $('proxyAddWarp');
+  button.disabled = true;
+  try {
+    await api('/panel/api/proxies/warp', { method: 'POST' });
+    toast('已注册并添加 WARP 节点，正在探测');
+    await loadProxies();
+  } catch (e) { toast('添加 WARP 失败：' + e.message, 'err'); }
+  finally { button.disabled = false; }
+};
+$('proxyRegionFilter').onchange = ev => {
+  proxyRegion = ev.target.value;
+  proxyPage = 1;
+  renderProxies();
+};
+$('proxyPrev').onclick = () => { proxyPage--; renderProxies(); };
+$('proxyNext').onclick = () => { proxyPage++; renderProxies(); };
+$('proxyImport').onclick = async () => {
+  const button = $('proxyImport'), lines = $('proxyLines').value;
+  if (!lines.trim()) { $('proxyLines').focus(); return; }
+  button.disabled = true;
+  try {
+    const data = await api('/panel/api/proxies', { method: 'POST', body: { lines } });
+    const rows = data.results || [];
+    const unsupported = rows.filter(r => r.status === 'unsupported').length;
+    $('proxyImportResults').textContent = '添加 ' + rows.filter(r => r.status === 'added').length + ' 个 · 重复 ' + rows.filter(r => r.status === 'duplicate').length + ' 个 · 无效 ' + rows.filter(r => r.status === 'invalid').length + ' 个' +
+      (unsupported ? ' · 不支持的协议 ' + unsupported + ' 个' : '') +
+      rows.filter(r => r.status === 'invalid' || r.status === 'unsupported').map(r => '\n第 ' + r.line + ' 行' + (r.name ? '（' + r.name + '）' : '') + '：' + r.error).join('');
+    const inputLines = lines.split('\n');
+    $('proxyLines').value = rows.filter(r => r.status === 'invalid').map(r => inputLines[r.line - 1]).join('\n');
+    await loadProxies();
+  } catch (e) { toast('添加失败：' + e.message, 'err'); }
+  finally { button.disabled = false; }
+};
+$('proxyCheckAll').onclick = async () => {
+  const button = $('proxyCheckAll');
+  button.disabled = true;
+  try { await api('/panel/api/proxies/check', { method: 'POST' }); toast('检测已排队', 'ok'); await loadProxies(); }
+  catch (e) { toast(e.message, 'err'); }
+  finally { button.disabled = false; }
+};
+$('proxyBody').addEventListener('click', async ev => {
+  const button = ev.target.closest('button[data-proxy-action]');
+  if (!button) return;
+  const { id, proxyAction: action } = button.dataset;
+  const item = proxyData && proxyData.proxies.find(p => p.id === id);
+  if (!item) return;
+  if (action === 'edit') {
+    proxyEditID = id;
+    $('proxyName').value = item.name;
+    $('proxyURL').value = item.url;
+    $('proxyPassword').value = '';
+    $('proxyEditor').hidden = false;
+    $('proxyName').focus();
+    return;
+  }
+  button.disabled = true;
+  try {
+    if (action === 'remove' && !confirm('删除代理「' + item.name + '」？')) return;
+    await api('/panel/api/proxies/' + encodeURIComponent(id) + (action === 'check' ? '/check' : ''), { method: action === 'check' ? 'POST' : 'DELETE' });
+    if (action === 'remove' && proxyEditID === id) { proxyEditID = null; $('proxyEditor').hidden = true; }
+    toast(action === 'check' ? '检测已排队' : '代理已删除', 'ok');
+    await loadProxies();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { button.disabled = false; }
+});
+$('proxyBody').addEventListener('change', async ev => {
+  const input = ev.target;
+  if (!input.matches || !input.matches('[data-proxy-toggle]')) return;
+  input.disabled = true;
+  try {
+    await api('/panel/api/proxies/' + encodeURIComponent(input.dataset.proxyToggle), { method: 'PATCH', body: { enabled: input.checked } });
+    await loadProxies();
+  } catch (e) { input.checked = !input.checked; toast(e.message, 'err'); }
+  finally { input.disabled = false; }
+});
+$('proxyCancel').onclick = () => {
+  const id = proxyEditID;
+  proxyEditID = null;
+  $('proxyEditor').hidden = true;
+  $('proxyPassword').value = '';
+  const origin = [...$('proxyBody').querySelectorAll('[data-proxy-action="edit"]')].find(el => el.dataset.id === id);
+  (origin || $('proxyAdd')).focus();
+};
+$('proxySave').onclick = async () => {
+  if (!proxyEditID) return;
+  const button = $('proxySave');
+  button.disabled = true;
+  try {
+    await api('/panel/api/proxies/' + encodeURIComponent(proxyEditID), { method: 'PATCH', body: {
+      name: $('proxyName').value, url: $('proxyURL').value, password: $('proxyPassword').value,
+    } });
+    await loadProxies();
+    $('proxyCancel').click();
+    toast('代理已保存', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+  finally { button.disabled = false; }
+};
+$('proxyHealthFields').addEventListener('input', () => { proxySettingsDirty = true; });
+$('proxyHealthSave').onclick = async () => {
+  const button = $('proxyHealthSave');
+  button.disabled = true;
+  try {
+    await api('/panel/api/proxies/health', { method: 'PUT', body: {
+      url: $('proxyHealthURL').value, interval_seconds: Number($('proxyInterval').value), timeout_seconds: Number($('proxyTimeout').value),
+      failure_threshold: Number($('proxyFailures').value), success_threshold: Number($('proxySuccesses').value),
+      max_bindings_per_proxy: Number($('proxyMaxBindings').value), rebind_minutes: Number($('proxyRebindMinutes').value),
+    } });
+    proxySettingsDirty = false;
+    toast('测活设置已保存', 'ok');
+    await loadProxies();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { button.disabled = false; }
+};
+
 /* ── 轮询与启动 ───────────────────────────────────────────────────── */
 async function refreshActive(showErr) {
   // 侧栏状态 / 顶栏元信息来自 overview，任何视图下都要刷新它（代价很小）。
@@ -908,6 +1259,7 @@ $('btnRefresh').onclick = () => {
   else if (view === 'agents') renderAgents();
   else if (view === 'requests') loadMetrics(true);
   else if (view === 'logs') loadLogs().catch((e) => toast(e.message, 'err'));
+  else if (view === 'proxies') loadProxies();
   else if (view === 'config') loadConfig().catch((e) => toast(e.message, 'err'));
 };
 async function boot() {

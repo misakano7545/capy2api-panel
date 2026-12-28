@@ -18,6 +18,7 @@ import (
 
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/pool"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/publicapi"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
@@ -1105,6 +1106,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		ctx = upstream.WithEffort(ctx, model, req.ReasoningEffort)
 	}
 	acc := l.Acc
+	// Every outbound call below (business API, public API, realtime, usage
+	// fetch, media upload) inherits this context and therefore the account's
+	// proxy binding.
+	ctx = proxypool.WithUID(ctx, acc.UID)
 	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
 		return err
@@ -1894,6 +1899,9 @@ func (s *Server) publicClient(apiKey string) *publicapi.Client {
 		evicted = append(evicted, oldest.client)
 	}
 	c := publicapi.New(s.cfg, apiKey)
+	if s.proxies != nil {
+		c.SetProxyPool(s.proxies)
+	}
 	s.pubClients[apiKey] = &pubClientEntry{client: c, apiKey: apiKey, lastUsed: now}
 	s.pubMu.Unlock()
 	for _, old := range evicted {

@@ -268,6 +268,18 @@ type Config struct {
 		VerboseLogs bool `json:"verbose_logs,omitempty"`
 	} `json:"device_tunnel"`
 
+	// Proxy controls the operator's proxy pool. The pool state (nodes,
+	// account bindings, health settings) lives in <data_dir>/proxy-pool.json,
+	// not in config.json.
+	Proxy struct {
+		// ExitLookup asks ip-api (through each proxy) for the exit's country
+		// and ISP after a successful health probe, so the panel can group
+		// proxies by exit region and label them. On by default: region
+		// grouping is the point, and a failed lookup only leaves the exit
+		// unknown. Set false to keep proxies from reaching ip-api.com.
+		ExitLookup bool `json:"exit_lookup"`
+	} `json:"proxy"`
+
 	// Realtime controls the early token stream. When enabled, the gateway
 	// opens Capy's realtime WebSocket in parallel with a turn and forwards the
 	// message_user final answer as it is generated; the public SSE stream still
@@ -488,6 +500,9 @@ func Defaults() *Config {
 	c.DeviceTunnel.WorktreeTTL = Duration(24 * time.Hour)
 	c.DeviceTunnel.WorktreeMaxMB = 1024
 	c.DeviceTunnel.VerboseLogs = false
+	// Exit lookup (ip-api through the proxy) is on by default so region
+	// grouping works out of the box.
+	c.Proxy.ExitLookup = true
 	// The archive is off by default: writing on the request path should be a
 	// deliberate choice. Metrics work either way.
 	c.Log.Archive = false

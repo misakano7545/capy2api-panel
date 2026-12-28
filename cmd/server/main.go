@@ -7,6 +7,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,8 +18,10 @@ import (
 	"github.com/misakano7545/capy2api-panel/internal/capyauth"
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/devicetunnel"
+	"github.com/misakano7545/capy2api-panel/internal/netutil"
 	"github.com/misakano7545/capy2api-panel/internal/panel"
 	"github.com/misakano7545/capy2api-panel/internal/pool"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/reqlog"
 	"github.com/misakano7545/capy2api-panel/internal/server"
 	"github.com/misakano7545/capy2api-panel/internal/store"
@@ -67,17 +70,34 @@ func main() {
 	srv := server.New(cfg, p, authMgr, client)
 	srv.SetRequestLog(reqLog)
 
+	// Operator proxy pool: state lives in <data_dir>/proxy-pool.json. Every
+	// account's outbound traffic (business API, public SSE, realtime socket,
+	// device tunnel, Clerk token exchange) follows that account's binding.
+	proxies, err := proxypool.New(filepath.Join(cfg.DataDir, "proxy-pool.json"),
+		netutil.NewTransport(cfg.Upstream.HeaderTimeout.Std()),
+		&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second})
+	if err != nil {
+		log.Fatalf("proxy pool: %v", err)
+	}
+	defer proxies.Close()
+	proxies.SetExitLookup(cfg.Proxy.ExitLookup)
+	client.SetProxyPool(proxies)
+	authMgr.SetProxyPool(proxies)
+	srv.SetProxyPool(proxies)
+
 	// Hold a device tunnel per account that has one, so Capy considers those
 	// devices online and will run threads on them. Tunnel connectivity is fed
 	// into the pool so an offline device leaves rotation immediately and a
 	// reconnect puts it back without waiting for a breaker to expire.
 	tunnels := devicetunnel.NewManager(cfg)
+	tunnels.SetProxyPool(proxies)
 	tunnels.SetOnChange(func(uid string, online bool) {
 		p.SetDeviceOnline(uid, online)
 	})
 	srv.SetTunnels(tunnels)
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
+	go proxies.Run(rootCtx)
 	accounts, _ := st.List()
 	tunnels.Start(rootCtx, accounts)
 	defer tunnels.Stop()
@@ -113,6 +133,7 @@ func main() {
 		SaveConfig:  saveCfg,
 		ClientCache: srv,
 		Version:     appVersion,
+		ProxyPool:   proxies,
 	})
 
 	mux := http.NewServeMux()

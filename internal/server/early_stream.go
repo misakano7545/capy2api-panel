@@ -531,7 +531,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		return
 	}
 
-	conn, err := realtime.Dial(ctx, s.cfg.Realtime.URL, jwt)
+	conn, err := realtime.Dial(ctx, s.cfg.Realtime.URL, jwt, s.proxies)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("chat: realtime unavailable (%v); req=%s using public SSE only", err, reqIDFromCtx(ctx))

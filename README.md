@@ -36,9 +36,24 @@
 | 用量 | 每账号费用、Token、余额（每个账号两次上游请求，手动刷新，不自动轮询） |
 | 模型与路由 | 自动发现的免费模型表（档位 / 提供方）+ 模型策略：`ads_only`、`allow_unknown`、手动放行 / 隐藏，可写时一次保存 |
 | 客户端接入 | Base URL、密钥说明，三份可直接复制的 curl / Claude Code 片段 |
+| 代理池 | 代理批量添加（URI / 订阅 / Clash 配置）、WARP 一键注册、自动测活与启停、按出口画像分区（国家+省），每代理绑号上限、固定地区绑定、账号行内出口下拉；支持 http / https / socks5 与进程内 WARP 隧道 |
 | 运行指标 | 请求计数状态条（完成 / 进行中 / 失败 / 成功率 / 平均耗时 / P95 / 首字 P95）+ 最近请求表（结果、路径、模型、账号、缓存命中、大小、来源）+ 归档查询（结果 / 模型 / 账号 / IP 过滤） |
 | 运行日志 | 按对话 / 隧道 / 系统分通道过滤的内存日志，缓冲溢出会提示丢了多少行 |
 | 配置 | 具名 API Keys 表格（脱敏）+ 增改删弹窗（名称 / 密钥 / RPM / 并发 / 模型白名单 / 禁用）；运行配置只读摘要 |
+
+### 代理池（region 敏感操作的出口控制）
+
+Capy 的 `-ads` 免费模型会按出口 IP 做地域判定。出口走哪条由每个账号的绑定决定，优先级：
+
+1. 账号绑定 `fixed`（指定节点）/ `region`（固定地区，地区内自动换节点）；
+2. 账号绑定 `direct`（直连）；
+3. 以上都没有 → 从「启用且健康」的节点里随机挑一条；没有可用节点则直连。
+
+绑定在「账号池」每行的出口下拉里改，或在「代理池」页看。**出口对账号的全部出站生效**：业务 API（`api.capy.ai`）、公开 SSE、realtime WebSocket、设备隧道、Clerk 换票、用量/模型刷新。加号（密码/验证码登录）时先选出口，登录成功后落成该账号的绑定。
+
+登录/加号这一步还没有 uid：弹窗里「本次登录出口」决定这次用哪条，登录成功后写成 `fixed` 或 `region` 绑定（失败只记日志，不阻断登录）。
+
+代理池状态存在 `<data_dir>/proxy-pool.json`（与 `config.json` 分开，写入走原子替换 + `.bak`）。测活默认 URL `https://capy.ai/`，每 60 秒一轮、30 秒超时，连续失败 3 次自动禁用、连续成功 2 次恢复；`proxy.exit_lookup`（默认开）在测活成功后经该代理查一次 ip-api 得到出口国家/省/ISP，用来展示与按地区分组——一个节点每 6 小时最多查一次。测试里不要打开它。
 
 面板与 `/v1/*` 共用同一个 `api_key` 鉴权（Bearer），未配置 `api_key` 时 fail-closed 返回 503。
 
@@ -75,12 +90,26 @@ GET  /panel/api/request_metrics     请求计数 + 最近请求 + 归档统计
 GET  /panel/api/request_logs        归档查询（outcome / model / account / client_ip / from / to）
 GET  /panel/api/keys                具名密钥列表（脱敏）
 POST /panel/api/keys                保存具名密钥列表（空密钥按同名继承）
+GET  /panel/api/proxies             代理池快照（节点 / 绑定 / 健康设置，凭据脱敏）
+POST /panel/api/proxies             批量添加（body: {lines}：URI 行 / base64 订阅 / Clash 配置）
+POST /panel/api/proxies/warp        注册并添加一个 WARP 节点
+PATCH  /panel/api/proxies/{id}      改名称 / 地址 / 密码 / 启用
+DELETE /panel/api/proxies/{id}      删除（仍有账号绑定时 409）
+POST /panel/api/proxies/check       全部检测（入队，异步探测）
+POST /panel/api/proxies/{id}/check  检测单个节点
+PUT  /panel/api/proxies/health      测活设置（url / interval / timeout / 阈值 / 绑号上限 / 改绑分钟）
+PUT  /panel/api/accounts/{uid}/proxy 账号出口绑定（mode: random|direct|fixed|region）
 ```
 
 ## 与上游的差异
 
 - `/panel/` 前端整体重写：`internal/panel/index.html`、`app.js`，新增 `theme.js`（首屏主题预热，CSP 下用外链脚本）。
 - `Deps` 新增 `Version` 字段，`/panel/api/overview` 返回 `version`，侧栏显示；`cmd/server` 注入 `appVersion`。
+- 新增 `internal/proxypool`（自 workbuddy2api-panel 移植：订阅解析 / Clash / WARP 隧道 / 出口画像 / 地区分组 / 固定地区绑定）与 `internal/safefile`（原子落盘 + BOM/坏文件回退）。
+- 新增 `internal/proxypool/route.go`：把出口选择接到普通 `http.Client` 上（ctx 的 uid 优先，其次 `Authorization` 里 Clerk 会话 JWT 的 `sub` 声明；登录等无 uid 出站用 `WithPinnedProxy`）。
+- 各客户端接入出口：`upstream.Client`、`publicapi.Client`、`realtime.Dial`/`Hub`、`devicetunnel`、`capyauth.Manager` 全部经 `proxypool.Manager.WrapClient`。
+- 面板新增「代理池」视图、账号行出口下拉、加号弹窗「本次登录出口」；新增 `/panel/api/proxies*`、`PUT /panel/api/accounts/{uid}/proxy`；配置新增 `proxy.exit_lookup`。
+- 账号删除时顺带解除它的代理绑定。
 - 新增 `GET /panel/theme.js` 路由。
 - 新增 `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`AGENTS.md`、发版工作流 `binaries.yml`。
 - 后端接口、转发逻辑、协议层与上游一致；`go.mod` 模块路径改为 `github.com/misakano7545/capy2api-panel`。

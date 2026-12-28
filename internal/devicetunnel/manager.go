@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/capy2api-panel/internal/config"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 )
 
@@ -37,6 +38,10 @@ type Manager struct {
 	everOnline map[string]bool
 	onChange   func(uid string, online bool)
 	reconnects atomic.Uint64
+
+	// pool routes the tunnel WebSocket through the account's proxy binding.
+	// nil = direct.
+	pool *proxypool.Manager
 }
 
 // Stats summarizes tunnel health for status/metrics.
@@ -58,6 +63,14 @@ func NewManager(cfg *config.Config) *Manager {
 		lastErr:    map[string]string{},
 		everOnline: map[string]bool{},
 	}
+}
+
+// SetProxyPool routes every tunnel's WebSocket handshake through the proxy
+// pool, following each account's binding.
+func (m *Manager) SetProxyPool(p *proxypool.Manager) {
+	m.mu.Lock()
+	m.pool = p
+	m.mu.Unlock()
 }
 
 // SetOnChange registers a callback fired whenever an account's tunnel
@@ -190,7 +203,12 @@ func (m *Manager) startOne(parent context.Context, a *store.Account) {
 	if host == "" {
 		host, _ = os.Hostname()
 	}
+	m.mu.Lock()
+	pool := m.pool
+	m.mu.Unlock()
 	rt := New(Options{
+		UID:               a.UID,
+		ProxyPool:         pool,
 		DeviceID:          a.DeviceID,
 		Token:             a.DeviceToken,
 		Hostname:          host,

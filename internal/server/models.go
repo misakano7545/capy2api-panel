@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
 )
 
@@ -292,6 +293,7 @@ func (s *Server) refreshAccountModels(ctx context.Context, uid string, adsOnly b
 	defer l.Release()
 
 	acc := l.Acc
+	ctx = proxypool.WithUID(ctx, acc.UID)
 	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
 		l.NoteResult(err)

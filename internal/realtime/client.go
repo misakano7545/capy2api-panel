@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/misakano7545/capy2api-panel/internal/netutil"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 )
 
 // Conn is one authenticated realtime WebSocket connection.
@@ -33,11 +34,16 @@ type Conn struct {
 }
 
 // Dial opens the realtime gateway and authenticates with a Clerk session JWT.
-func Dial(ctx context.Context, url, jwt string) (*Conn, error) {
+// pool is optional: when non-nil the WebSocket handshake is routed through the
+// account's proxy binding (taken from ctx).
+func Dial(ctx context.Context, url, jwt string, pool *proxypool.Manager) (*Conn, error) {
 	if strings.TrimSpace(url) == "" {
 		return nil, errors.New("realtime: empty url")
 	}
 	httpClient := &http.Client{Transport: netutil.NewTransport(30 * time.Second)}
+	if pool != nil {
+		httpClient = pool.WrapClient(httpClient)
+	}
 	c, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: httpClient})
 	if err != nil {
 		return nil, fmt.Errorf("realtime dial: %w", err)

@@ -15,6 +15,7 @@ import (
 	"github.com/misakano7545/capy2api-panel/internal/config"
 	"github.com/misakano7545/capy2api-panel/internal/devicetunnel"
 	"github.com/misakano7545/capy2api-panel/internal/pool"
+	"github.com/misakano7545/capy2api-panel/internal/proxypool"
 	"github.com/misakano7545/capy2api-panel/internal/publicapi"
 	"github.com/misakano7545/capy2api-panel/internal/realtime"
 	"github.com/misakano7545/capy2api-panel/internal/reqlog"
@@ -35,6 +36,9 @@ type Server struct {
 	// reqLog collects per-request metrics. Optional: nil disables tracing.
 	reqLog  *reqlog.Recorder
 	tunnels *devicetunnel.Manager
+	// proxies routes outbound calls through the operator's proxy pool, per
+	// account. Optional: nil = every client stays direct.
+	proxies *proxypool.Manager
 
 	createdAt time.Time
 	rotations atomic.Uint64
@@ -124,6 +128,10 @@ func (s *Server) SetRequestLog(r *reqlog.Recorder) { s.reqLog = r }
 
 // SetTunnels attaches the tunnel manager for stats reporting.
 func (s *Server) SetTunnels(m *devicetunnel.Manager) { s.tunnels = m }
+
+// SetProxyPool attaches the proxy pool used for account-aware outbound
+// routing. Must be called before Start.
+func (s *Server) SetProxyPool(m *proxypool.Manager) { s.proxies = m }
 
 // Start launches background maintenance: session sweeping and model refresh.
 // It returns immediately.

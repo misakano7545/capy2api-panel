@@ -1437,6 +1437,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       <li><a href="#agents" data-view="agents" title="客户端接入">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="4.6" r="2.1"/><path d="M3.8 13.4c0-2.2 1.9-3.6 4.2-3.6s4.2 1.4 4.2 3.6"/></svg>
         客户端接入</a></li>
+      <li><a href="#proxies" data-view="proxies" title="代理池">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.6" y="9.2" width="4" height="4" rx="1"/><rect x="10.4" y="9.2" width="4" height="4" rx="1"/><rect x="6" y="1.8" width="4" height="4" rx="1"/><path d="M8 5.8v3.4M3.6 9.2V7.5h8.8v1.7"/></svg>
+        代理池</a></li>
       <li class="nav-sec">监控与配置</li>
       <li><a href="#requests" data-view="requests" title="运行指标">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 12.5 5.4 8l2.8 2 4.2-5.4"/><path d="M2 14h12"/></svg>
@@ -1658,6 +1661,69 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       </div>
     </section>
 
+    <!-- 代理池：一条出口可以绑给账号；按地区（出口画像）自动分组 -->
+    <section class="view" id="view-proxies" hidden>
+      <div class="box">
+        <header>
+          <h3>代理池 <span class="hint">账号行可单独绑定；未绑定的从可用代理里随机挑一条</span></h3>
+          <span class="grow"></span>
+          <label class="note" style="display:flex;align-items:center;gap:6px">地区
+            <select id="proxyRegionFilter" aria-label="按地区筛选代理"></select>
+          </label>
+          <button type="button" class="xs" id="proxyCheckAll"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>全部检测</button>
+          <button type="button" class="xs primary" id="proxyAdd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>添加代理</button>
+          <button type="button" class="xs" id="proxyAddWarp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v18M3 12h18"/></svg>添加 WARP</button>
+        </header>
+        <div class="state" id="proxySummary" role="status">读取中…</div>
+        <details class="proxy-section" id="proxyImportPanel">
+          <summary>批量添加</summary>
+          <label for="proxyLines">代理地址 / 订阅内容</label>
+          <textarea id="proxyLines" spellcheck="false" placeholder="http://HOST:8080&#10;https://USER:PASSWORD@HOST:443&#10;socks5://HOST:1080&#10;&#10;也可以直接粘 Clash 配置或整段 base64 订阅（只导入其中 http / socks5 节点，其余会逐条说明跳过原因）"></textarea>
+          <button type="button" class="primary" id="proxyImport">添加</button>
+          <div class="proxy-result" id="proxyImportResults" role="status"></div>
+        </details>
+        <section class="proxy-section" id="proxyEditor" hidden aria-label="编辑代理">
+          <h3>编辑代理</h3>
+          <div class="proxy-fields">
+            <label>名称<input id="proxyName" maxlength="128"></label>
+            <label class="wide">代理地址<input id="proxyURL" spellcheck="false" autocomplete="off"></label>
+            <label>密码<input id="proxyPassword" type="password" autocomplete="new-password" placeholder="留空保持原值"></label>
+          </div>
+          <div class="proxy-actions">
+            <button type="button" class="primary" id="proxySave">保存</button>
+            <button type="button" id="proxyCancel">取消</button>
+          </div>
+        </section>
+        <div class="proxy-section bleed">
+          <div class="tbl-wrap">
+            <table class="acc proxy-table">
+              <thead><tr><th>名称 / 协议</th><th>地址</th><th>状态</th><th class="num">延迟</th><th>最近检测</th><th>错误</th><th class="num">绑定数</th><th>启用</th><th>操作</th></tr></thead>
+              <tbody id="proxyBody"><tr><td colspan="9"><div class="empty">读取中…</div></td></tr></tbody>
+            </table>
+          </div>
+          <div class="proxy-pagination">
+            <button type="button" class="icon" id="proxyPrev" title="上一页" aria-label="上一页"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg></button>
+            <span class="note" id="proxyPage">1 / 1</span>
+            <button type="button" class="icon" id="proxyNext" title="下一页" aria-label="下一页"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg></button>
+          </div>
+        </div>
+        <details class="proxy-section" id="proxyHealthPanel">
+          <summary>自动测活设置</summary>
+          <div class="proxy-fields" id="proxyHealthFields">
+            <label class="wide">检测 URL<input id="proxyHealthURL" type="url"></label>
+            <label>检测间隔（秒）<input id="proxyInterval" type="number" min="1" max="86400" value="60"></label>
+            <label>超时（秒）<input id="proxyTimeout" type="number" min="1" max="300" value="30"></label>
+            <label>连续失败禁用次数<input id="proxyFailures" type="number" min="1" max="100" value="3"></label>
+            <label>连续成功恢复次数<input id="proxySuccesses" type="number" min="1" max="100" value="2"></label>
+            <label>每代理绑号上限<input id="proxyMaxBindings" type="number" min="0" max="1000" value="0" title="0 = 不限；只约束按地区自动分配"></label>
+            <label>旧式自动绑定改绑（连续不可用分钟）<input id="proxyRebindMinutes" type="number" min="0" max="10080" value="0" title="0 = 关闭；固定地区绑定不受此项影响"></label>
+          </div>
+          <div class="note" style="margin-bottom:12px">每代理绑号上限只约束按地区分配；设为 0 不限。「固定地区」绑定在节点被判不健康（连续失败达到阈值）后立即在本地区内换节点，同地区没有可用节点就保持原绑定，绝不跨地区；上面的分钟数只作用于旧式自动分配绑定（0 = 关闭）。手工指定的固定绑定不会自动改绑。</div>
+          <button type="button" class="primary" id="proxyHealthSave">保存设置</button>
+        </details>
+      </div>
+    </section>
+
     <!-- 配置 -->
     <section class="view" id="view-config" hidden>
       <div class="box">
@@ -1695,6 +1761,11 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
       </div>
     </header>
     <div class="body">
+      <div id="addProxyRow">
+        <label class="fld" style="margin-bottom:0"><span class="lb">本次登录出口</span>
+          <select id="addProxy" aria-label="添加账号出口"></select></label>
+        <div class="hint" style="margin-top:4px">自动选择 = 从启用且健康的代理里随机挑一条，登录后绑定到这个号；选「直连」或指定节点 / 固定地区则按所选绑定。</div>
+      </div>
       <div id="addTabPwd" class="tab-panel">
         <div class="hint" style="margin-bottom:12px">直接向 Capy 登录并添加账号，不需要桌面端、不需要 Windows。仅能登录已存在的账号（Clerk 注册要求 captcha）。密码只透传给 Clerk，不落盘、不入日志。</div>
         <label class="fld"><span class="lb">邮箱</span>
