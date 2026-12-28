@@ -30,7 +30,7 @@ import (
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
 )
 
-//go:embed index.html app.js
+//go:embed index.html app.js theme.js
 var assets embed.FS
 
 // KeyAdmin lets the panel list and replace named API keys. Implemented by
@@ -76,6 +76,8 @@ type Deps struct {
 	// ClientCache releases cached outbound clients for removed accounts.
 	// Optional; implemented by server.Server.
 	ClientCache ClientCacheAdmin
+	// Version is the build/release version shown in the sidebar. Optional.
+	Version string
 }
 
 // ClientCacheAdmin drops cached public-API clients when an account is removed
@@ -101,6 +103,7 @@ func New(d Deps) *Panel { return &Panel{d: d, logins: newLoginStore()} }
 func (p *Panel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /panel/{$}", p.index)
 	mux.HandleFunc("GET /panel/app.js", p.appJS)
+	mux.HandleFunc("GET /panel/theme.js", p.themeJS)
 
 	mux.HandleFunc("GET /panel/api/overview", p.guard(p.overview))
 	mux.HandleFunc("GET /panel/api/models", p.guard(p.models))
@@ -179,6 +182,19 @@ func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) appJS(w http.ResponseWriter, r *http.Request) {
 	body, err := assets.ReadFile("app.js")
+	if err != nil {
+		http.Error(w, "ui missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(body)
+}
+
+// themeJS serves the first-paint theme preload script, loaded synchronously in
+// <head> before the stylesheet so a refresh never flashes the wrong theme.
+func (p *Panel) themeJS(w http.ResponseWriter, r *http.Request) {
+	body, err := assets.ReadFile("theme.js")
 	if err != nil {
 		http.Error(w, "ui missing", http.StatusInternalServerError)
 		return
@@ -284,6 +300,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 
 	overview := map[string]any{
 		"service":  "capy2api",
+		"version":  p.d.Version,
 		"accounts": views,
 		"pool": map[string]any{
 			"loaded":   p.d.Pool.Count(),

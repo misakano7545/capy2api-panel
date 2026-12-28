@@ -1,15 +1,90 @@
-# capy2api
+<h1 align="center">Capy2API Panel</h1>
 
-把 Capy 桌面客户端的**广告支持免费模型**包装成 OpenAI 兼容 API 的多账号网关。
+<p align="center">
+  <b>把 Capy 桌面客户端的广告支持免费模型变成 OpenAI / Anthropic 兼容 API 的多账号网关 · 附重写后的 Web 控制台</b><br>
+  Go 单二进制 · 无外部依赖 · 前端不需要构建 · OpenAI Chat / Anthropic Messages / OpenAI Responses
+</p>
 
-Go 单二进制，无外部依赖，前端不需要构建。
+<p align="center">
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.23-00ADD8?logo=go&logoColor=white&style=flat-square">
+  <img alt="API" src="https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic-412991?style=flat-square">
+  <img alt="Deploy" src="https://img.shields.io/badge/Deploy-Single_Binary%20%7C%20Docker-2496ED?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
+</p>
+
+---
+
+> **本仓库是 [zuiyi233/capy2api](https://github.com/zuiyi233/capy2api) 的分支（基线 `323bf36`，2026-12-27）。**
+> 转发核心、协议兼容层、账号池、设备隧道、附件与工具桥接全部来自上游；
+> 本分支只做一件事：把 `/panel/` 控制台按
+> [workbuddy2api-panel](https://github.com/misakano7545/workbuddy2api-panel) 的结构与交互重写，
+> 并补齐 Dockerfile / compose / 发版工作流。上游的协议细节见
+> [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 与 [`docs/DEPLOY.md`](docs/DEPLOY.md)。
+
+> ⚠️ 本项目通过逆向 Capy 桌面端私有协议实现，**仅限本人授权账号、本机 / 私有环境使用**。
+> 非官方客户端带来的账号风控 / 封禁由使用者自行承担；请勿用于对外转卖或批量小号。
+
+## 面板做了什么
+
+界面骨架与交互对齐 WorkBuddy2api Panel：左侧分组导航 + 顶部磨砂栏 + 视图分页 + `table.acc` 表格 +
+`veil/dlg` 弹窗 + 右下角 toast，明暗两套主题（跟随系统 / 浅色 / 深色三态，首屏不闪）。
+所有视图**先看再操作**：列表和状态先展示，耗时动作（登录、绑定设备、测试、用量拉取）只有点了才跑。
+
+| 视图 | 内容 |
+|---|---|
+| 账号池 | 7 格状态条（总数 / 可用 / 禁用 / 请求中 / 设备在线 / 免费模型 / 排队）+ 账号表：账号与 UID、设备绑定与在线状态、启用/停用/认证失效标签、请求数、P50·P95、成功率；行内 测试 / 绑定设备 / 启用·停用 / 删除。弹窗加号分四页签：密码登录、验证码登录、粘贴凭证、本机 profile 导入 |
+| 用量 | 每账号费用、Token、余额（每个账号两次上游请求，手动刷新，不自动轮询） |
+| 模型与路由 | 自动发现的免费模型表（档位 / 提供方）+ 模型策略：`ads_only`、`allow_unknown`、手动放行 / 隐藏，可写时一次保存 |
+| 客户端接入 | Base URL、密钥说明，三份可直接复制的 curl / Claude Code 片段 |
+| 运行指标 | 请求计数状态条（完成 / 进行中 / 失败 / 成功率 / 平均耗时 / P95 / 首字 P95）+ 最近请求表（结果、路径、模型、账号、缓存命中、大小、来源）+ 归档查询（结果 / 模型 / 账号 / IP 过滤） |
+| 运行日志 | 按对话 / 隧道 / 系统分通道过滤的内存日志，缓冲溢出会提示丢了多少行 |
+| 配置 | 具名 API Keys 表格（脱敏）+ 增改删弹窗（名称 / 密钥 / RPM / 并发 / 模型白名单 / 禁用）；运行配置只读摘要 |
+
+面板与 `/v1/*` 共用同一个 `api_key` 鉴权（Bearer），未配置 `api_key` 时 fail-closed 返回 503。
+
+## Docker
+
+```bash
+cp config.example.json config.json   # 改成自己的 api_key
+mkdir -p auths data
+docker compose up -d --build
+```
+
+镜像默认以 uid 10001 运行，挂载目录属主不对时按 `docker-compose.yml` 里的注释处理（`PUID/PGID` 或 `chown`）。
+容器内用 `CAPY2API_LISTEN=0.0.0.0:8791` 放开监听。
+
+## 面板接口（`/panel/api/*`，Bearer 主密钥）
 
 ```
-OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent（跑在你登录的机器上）
+GET  /panel/api/overview            账号表、池状态、免费模型、server 快照、version
+GET  /panel/api/models              免费模型列表
+GET  /panel/api/usage               每账号用量与余额
+GET  /panel/api/config              模型策略 + 池参数（含 writable）
+POST /panel/api/config              保存模型策略（ads_only / allow / hidden / allow_unknown）
+POST /panel/api/accounts/add        粘贴凭证添加
+POST /panel/api/accounts/import     本机 profile 导入
+POST /panel/api/login/password      邮箱 + 密码登录
+POST /panel/api/login/start         发送邮箱验证码
+POST /panel/api/login/verify        验证码登录
+POST /panel/api/accounts/{uid}/test            连通性测试（会回填 device_id / api_key）
+POST /panel/api/accounts/{uid}/device/enroll   绑定码流程创建设备
+POST /panel/api/accounts/{uid}/enable|disable  启用 / 停用
+POST /panel/api/accounts/{uid}/remove          删除账号并释放缓存客户端
+GET  /panel/api/logs                内存日志（?ch=chat|tunnel|sys&limit=N）
+GET  /panel/api/request_metrics     请求计数 + 最近请求 + 归档统计
+GET  /panel/api/request_logs        归档查询（outcome / model / account / client_ip / from / to）
+GET  /panel/api/keys                具名密钥列表（脱敏）
+POST /panel/api/keys                保存具名密钥列表（空密钥按同名继承）
 ```
 
-> 本项目通过逆向 Capy 桌面端 0.10.0 的私有协议实现，仅供个人学习与自用。
-> 使用前请确认你拥有相关账号的合法使用权，并自行承担由此产生的费用与合规风险。
+## 与上游的差异
+
+- `/panel/` 前端整体重写：`internal/panel/index.html`、`app.js`，新增 `theme.js`（首屏主题预热，CSP 下用外链脚本）。
+- `Deps` 新增 `Version` 字段，`/panel/api/overview` 返回 `version`，侧栏显示；`cmd/server` 注入 `appVersion`。
+- 新增 `GET /panel/theme.js` 路由。
+- 新增 `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`AGENTS.md`、发版工作流 `binaries.yml`。
+- 后端接口、转发逻辑、协议层与上游一致；`go.mod` 模块路径改为 `github.com/misakano7545/capy2api-panel`。
+- 面板样式与令牌来自 [workbuddy2api-panel](https://github.com/misakano7545/workbuddy2api-panel)（含少量本仓不使用的规则，未逐条裁剪）。
 
 ## 能做什么
 

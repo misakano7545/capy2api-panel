@@ -1,0 +1,30 @@
+services:
+  capy2api:
+    # 默认使用预编译镜像：docker compose pull && docker compose up -d --no-build。
+    image: ghcr.io/misakano7545/capy2api-panel:latest
+    # 源码构建：注释 image，取消下面 build 段的注释，
+    # 再 docker compose up -d --build；两种方式二选一。
+    # build:
+    #   context: .
+    #   args:
+    #     APP_VERSION: ${APP_VERSION:-dev}
+    container_name: capy2api
+    restart: unless-stopped
+    # 容器默认以 app 用户（uid 10001）运行。宿主机挂载目录属主不同会导致
+    # 写入 auths/*.json 失败，三种解法任选：
+    #   1) PUID=$(id -u) PGID=$(id -g) docker compose up -d
+    #   2) sudo chown -R 10001:10001 ./auths ./data ./config.json
+    #   3) user: "0:0"
+    user: "${PUID:-10001}:${PGID:-10001}"
+    environment:
+      - TZ=Asia/Shanghai
+      - CAPY2API_LISTEN=0.0.0.0:8791
+      - CAPY2API_API_KEY=${CAPY2API_API_KEY:-}
+    ports:
+      - "8791:8791"
+    volumes:
+      - ./auths:/app/auths
+      - ./data:/app/data
+      # 宿主机必须先有 config.json（cp config.example.json config.json）。
+      # 不挂 :ro：面板「模型策略」与「配置 → API Keys」要写回此文件。
+      - ./config.json:/app/config.json

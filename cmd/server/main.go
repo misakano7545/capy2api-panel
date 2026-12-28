@@ -112,6 +112,7 @@ func main() {
 		ConfigPath:  abs,
 		SaveConfig:  saveCfg,
 		ClientCache: srv,
+		Version:     appVersion,
 	})
 
 	mux := http.NewServeMux()
