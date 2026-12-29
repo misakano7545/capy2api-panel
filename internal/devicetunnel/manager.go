@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,12 +136,8 @@ func (m *Manager) Ensure(a *store.Account) {
 		return
 	}
 	m.mu.Lock()
-	cancel := m.cancels[a.UID]
 	base := m.base
 	m.mu.Unlock()
-	if cancel != nil {
-		cancel() // restart with the credentials we just obtained
-	}
 	m.startOne(base, a)
 }
 
@@ -164,9 +161,14 @@ func (m *Manager) StopOne(uid string) {
 	}
 }
 
-// notifyOnline records a connectivity flip and fires the callback.
-func (m *Manager) notifyOnline(uid string, online bool) {
+// notifyOnlineFor records a connectivity flip and fires the callback only when
+// rt is still the active runtime registered for uid.
+func (m *Manager) notifyOnlineFor(uid string, rt *Runtime, online bool) {
 	m.mu.Lock()
+	if m.runtimes[uid] != rt {
+		m.mu.Unlock()
+		return
+	}
 	prev, had := m.online[uid]
 	m.online[uid] = online
 	if online && (!had || !prev) {
@@ -212,8 +214,8 @@ func (m *Manager) startOne(parent context.Context, a *store.Account) {
 		DeviceID:          a.DeviceID,
 		Token:             a.DeviceToken,
 		Hostname:          host,
-		OS:                deviceOS(),
-		Arch:              deviceArch(),
+		OS:                runtime.GOOS,
+		Arch:              DeviceArch(runtime.GOARCH),
 		WorktreeBase:      filepath.Join(m.worktreeBase(), sanitize(a.UID)),
 		WorktreeQuotaBase: m.worktreeBase(),
 		WorktreeMaxBytes:  m.worktreeMaxBytes(),
@@ -223,18 +225,22 @@ func (m *Manager) startOne(parent context.Context, a *store.Account) {
 	})
 
 	m.mu.Lock()
+	prevCancel := m.cancels[a.UID]
 	m.runtimes[a.UID] = rt
 	m.cancels[a.UID] = cancel
 	m.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 
 	go func() {
 		err := rt.Run(ctx)
 		m.mu.Lock()
-		if err != nil && ctx.Err() == nil {
+		if m.runtimes[a.UID] == rt && err != nil && ctx.Err() == nil {
 			m.lastErr[a.UID] = err.Error()
 		}
 		m.mu.Unlock()
-		m.notifyOnline(a.UID, false)
+		m.notifyOnlineFor(a.UID, rt, false)
 	}()
 
 	// Mirror liveness into the manager so the panel does not have to poke the
@@ -250,11 +256,15 @@ func (m *Manager) startOne(parent context.Context, a *store.Account) {
 				online := rt.Online()
 				lastErr := rt.LastError()
 				m.mu.Lock()
+				if m.runtimes[a.UID] != rt {
+					m.mu.Unlock()
+					return
+				}
 				m.lastErr[a.UID] = lastErr
 				prev, had := m.online[a.UID]
 				m.mu.Unlock()
 				if !had || prev != online {
-					m.notifyOnline(a.UID, online)
+					m.notifyOnlineFor(a.UID, rt, online)
 				}
 			}
 		}
@@ -276,15 +286,18 @@ func (m *Manager) Status(uid string) (online bool, lastErr string, enabled bool)
 	return m.online[uid], m.lastErr[uid], m.Enabled()
 }
 
-// deviceOS and deviceArch mirror the values Capy expects in the hello frame.
-func deviceOS() string { return "linux" }
-
-func deviceArch() string {
-	switch os.Getenv("GOARCH") {
+// DeviceArch maps a Go architecture to the name used in enrollment and hello.
+func DeviceArch(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86_64"
 	case "arm64":
 		return "arm64"
+	case "386":
+		return "x86"
+	default:
+		return goarch
 	}
-	return "x86_64"
 }
 
 func sanitize(s string) string {

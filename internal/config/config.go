@@ -272,11 +272,11 @@ type Config struct {
 	// account bindings, health settings) lives in <data_dir>/proxy-pool.json,
 	// not in config.json.
 	Proxy struct {
-		// ExitLookup asks ip-api (through each proxy) for the exit's country
+		// ExitLookup asks ipwho.is (through each proxy) for the exit's country
 		// and ISP after a successful health probe, so the panel can group
 		// proxies by exit region and label them. On by default: region
 		// grouping is the point, and a failed lookup only leaves the exit
-		// unknown. Set false to keep proxies from reaching ip-api.com.
+		// unknown. Set false to keep proxies from reaching ipwho.is.
 		ExitLookup bool `json:"exit_lookup"`
 	} `json:"proxy"`
 
@@ -462,7 +462,7 @@ func ValidateAPIKeys(legacy string, specs []APIKeySpec) ([]APIKeySpec, error) {
 // Capy desktop client (v0.10.0).
 func Defaults() *Config {
 	c := &Config{}
-	c.Listen = ":8791"
+	c.Listen = "127.0.0.1:8791"
 	c.AuthDir = "./auths"
 	c.DataDir = "./data"
 	c.Server.ReadTimeout = Duration(300 * time.Second)
@@ -492,15 +492,15 @@ func Defaults() *Config {
 	c.Pool.StickyWait = Duration(1500 * time.Millisecond)
 	c.Pool.SessionPersist = true
 	c.Pool.CacheAffinity = true
-	// Off by default: holding a device tunnel means answering a remote agent's
-	// machine RPCs from this host, which an operator should opt into knowingly.
-	c.DeviceTunnel.Enabled = false
+	// On by default so headless deployments work out of the box without a
+	// Capy desktop client; bash RPC stays off unless opted in explicitly.
+	c.DeviceTunnel.Enabled = true
 	c.DeviceTunnel.AllowBash = false
 	c.DeviceTunnel.RandomizeName = true
 	c.DeviceTunnel.WorktreeTTL = Duration(24 * time.Hour)
 	c.DeviceTunnel.WorktreeMaxMB = 1024
 	c.DeviceTunnel.VerboseLogs = false
-	// Exit lookup (ip-api through the proxy) is on by default so region
+	// Exit lookup (ipwho.is through the proxy) is on by default so region
 	// grouping works out of the box.
 	c.Proxy.ExitLookup = true
 	// The archive is off by default: writing on the request path should be a

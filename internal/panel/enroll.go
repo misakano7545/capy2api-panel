@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -71,7 +72,7 @@ func (p *Panel) enrollDeviceWithJWT(ctx context.Context, acc *store.Account, jwt
 			host = devicetunnel.SanitizeName(h)
 		}
 	}
-	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, "linux", "x86_64")
+	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, runtime.GOOS, devicetunnel.DeviceArch(runtime.GOARCH))
 	if err != nil {
 		return nil, enrollErr(http.StatusBadGateway, "code_failed", err.Error())
 	}
@@ -84,11 +85,15 @@ func (p *Panel) enrollDeviceWithJWT(ctx context.Context, acc *store.Account, jwt
 	if interval < time.Second {
 		interval = 2 * time.Second
 	}
-	deadline := time.Now().Add(deviceEnrollPollTimeout)
+	pollCtx, pollCancel := context.WithTimeout(ctx, deviceEnrollPollTimeout)
+	defer pollCancel()
 	var enrolled *upstream.DeviceEnrollment
-	for time.Now().Before(deadline) {
-		res, perr := p.d.Client.PollDeviceCode(ctx, jwt, code.DeviceCode)
+	for pollCtx.Err() == nil {
+		res, perr := p.d.Client.PollDeviceCode(pollCtx, jwt, code.DeviceCode)
 		if perr != nil {
+			if pollCtx.Err() != nil {
+				return nil, enrollErr(http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
+			}
 			return nil, enrollErr(http.StatusBadGateway, "poll_failed", perr.Error())
 		}
 		switch res.Status {
@@ -101,7 +106,7 @@ func (p *Panel) enrollDeviceWithJWT(ctx context.Context, acc *store.Account, jwt
 			break
 		}
 		select {
-		case <-ctx.Done():
+		case <-pollCtx.Done():
 			return nil, enrollErr(http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
 		case <-time.After(interval):
 		}

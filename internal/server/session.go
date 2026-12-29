@@ -96,6 +96,88 @@ type sessionStore struct {
 	dirty       bool
 	saves       uint64
 	lastSaveErr string
+
+	inUse   map[evictedSession]*jamUse
+	onEvict func([]evictedSession)
+}
+
+type evictedSession struct {
+	jamID string
+	orgID string
+	uid   string
+}
+
+// SetOnEvict registers a callback invoked outside ss.mu whenever an entry with
+// a non-empty jamID is evicted by capacity LRU or expired by TTL.
+func (ss *sessionStore) SetOnEvict(fn func([]evictedSession)) {
+	ss.mu.Lock()
+	ss.onEvict = fn
+	ss.mu.Unlock()
+}
+
+type jamUse struct {
+	refs    int
+	retired bool
+}
+
+// holdLocked pins this upstream identity, not the replaceable session key.
+func (ss *sessionStore) holdLocked(id evictedSession) func() {
+	u := ss.inUse[id]
+	if u == nil {
+		u = &jamUse{}
+		ss.inUse[id] = u
+	}
+	u.refs++
+	return func() {
+		ss.mu.Lock()
+		u.refs--
+		if u.refs != 0 {
+			ss.mu.Unlock()
+			return
+		}
+		delete(ss.inUse, id)
+		if u.retired {
+			ss.unlockAndNotify([]evictedSession{id})
+		} else {
+			ss.mu.Unlock()
+		}
+	}
+}
+
+// unlockAndNotify finishes an eviction batch while membership and reference
+// counts are stable, then invokes the external callback off-lock.
+func (ss *sessionStore) unlockAndNotify(batch []evictedSession) {
+	notify := ss.onEvict
+	if len(batch) == 0 || notify == nil {
+		ss.mu.Unlock()
+		return
+	}
+	pending := make(map[evictedSession]bool, len(batch))
+	for _, id := range batch {
+		pending[id] = true
+	}
+	// Restored snapshots can bind a single upstream jam under multiple keys.
+	for _, e := range ss.m {
+		if s := e.sess; s != nil {
+			delete(pending, evictedSession{s.jamID, s.orgID, s.uid})
+		}
+	}
+	ready := batch[:0]
+	for _, id := range batch {
+		if !pending[id] {
+			continue
+		}
+		delete(pending, id)
+		if u := ss.inUse[id]; u != nil {
+			u.retired = true
+		} else {
+			ready = append(ready, id)
+		}
+	}
+	ss.mu.Unlock()
+	if len(ready) > 0 {
+		notify(ready)
+	}
 }
 
 type sessEntry struct {
@@ -125,49 +207,65 @@ func newSessionStore(ttl time.Duration, max int) *sessionStore {
 		m:         map[string]*sessEntry{},
 		autoIndex: map[string][]string{},
 		locks:     map[string]*keyLock{},
+		inUse:     map[evictedSession]*jamUse{},
 	}
 }
 
 // dropLocked removes one entry and its auto-index reference. Caller holds mu.
-func (ss *sessionStore) dropLocked(key string) {
+// Returns the evicted jam metadata when the dropped entry carried a jamID.
+func (ss *sessionStore) dropLocked(key string) []evictedSession {
 	e, ok := ss.m[key]
 	if !ok {
-		return
+		return nil
 	}
 	delete(ss.m, key)
-	if e.sess != nil && e.sess.baseKey != "" {
-		slots := ss.autoIndex[e.sess.baseKey]
-		for i, k := range slots {
-			if k == key {
-				slots = append(slots[:i], slots[i+1:]...)
-				break
-			}
+	var ev []evictedSession
+	if e.sess != nil {
+		if e.sess.jamID != "" {
+			id := evictedSession{e.sess.jamID, e.sess.orgID, e.sess.uid}
+			ev = []evictedSession{id}
 		}
-		if len(slots) == 0 {
-			delete(ss.autoIndex, e.sess.baseKey)
-		} else {
-			ss.autoIndex[e.sess.baseKey] = slots
+		if e.sess.baseKey != "" {
+			slots := ss.autoIndex[e.sess.baseKey]
+			for i, k := range slots {
+				if k == key {
+					slots = append(slots[:i], slots[i+1:]...)
+					break
+				}
+			}
+			if len(slots) == 0 {
+				delete(ss.autoIndex, e.sess.baseKey)
+			} else {
+				ss.autoIndex[e.sess.baseKey] = slots
+			}
 		}
 	}
 	ss.dirty = true
+	return ev
 }
 
 func (ss *sessionStore) get(key string) *chatSession {
+	s, _ := ss.lookup(key, false)
+	return s
+}
+
+func (ss *sessionStore) lookup(key string, hold bool) (*chatSession, func()) {
 	if key == "" {
-		return nil
+		return nil, nil
 	}
+	var ev []evictedSession
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	defer func() { ss.unlockAndNotify(ev) }()
 	e, ok := ss.m[key]
 	if !ok {
 		ss.misses++
-		return nil
+		return nil, nil
 	}
 	now := time.Now()
 	if now.After(e.expiresAt) {
-		ss.dropLocked(key)
+		ev = ss.dropLocked(key)
 		ss.misses++
-		return nil
+		return nil, nil
 	}
 	e.lastUsed = now
 	// Sliding TTL: an active conversation keeps its warm jam alive as long as
@@ -175,18 +273,22 @@ func (ss *sessionStore) get(key string) *chatSession {
 	e.expiresAt = now.Add(ss.ttl)
 	ss.hits++
 	copy := *e.sess
-	return &copy
+	if hold && copy.jamID != "" {
+		return &copy, ss.holdLocked(evictedSession{copy.jamID, copy.orgID, copy.uid})
+	}
+	return &copy, nil
 }
 
 func (ss *sessionStore) put(key string, s *chatSession) {
 	if key == "" || s == nil {
 		return
 	}
+	var ev []evictedSession
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	defer func() { ss.unlockAndNotify(ev) }()
 	now := time.Now()
 	if _, exists := ss.m[key]; !exists && ss.max > 0 && len(ss.m) >= ss.max {
-		ss.evictOldestLocked()
+		ev = ss.evictOldestLocked()
 	}
 	ss.m[key] = &sessEntry{sess: s, expiresAt: now.Add(ss.ttl), lastUsed: now}
 	ss.dirty = true
@@ -221,8 +323,9 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 	if base == "" {
 		return ""
 	}
+	var evicted []evictedSession
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	defer func() { ss.unlockAndNotify(evicted) }()
 	now := time.Now()
 
 	slots := append([]string(nil), ss.autoIndex[base]...)
@@ -231,7 +334,7 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 		e := ss.m[k]
 		if e == nil || now.After(e.expiresAt) {
 			if e != nil {
-				ss.dropLocked(k)
+				evicted = append(evicted, ss.dropLocked(k)...)
 			}
 			continue
 		}
@@ -253,7 +356,7 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 	candidates := make([]autoCandidate, 0, 2)
 	for _, k := range ss.autoIndex[base] {
 		e := ss.m[k]
-		if e == nil || e.sess == nil || !autoEntryMatches(e, fp) {
+		if !autoEntryMatches(e, fp) {
 			continue
 		}
 		candidates = append(candidates, autoCandidate{
@@ -468,7 +571,7 @@ func (ss *sessionStore) rebind(key string, s *chatSession) {
 	ss.mu.Unlock()
 }
 
-func (ss *sessionStore) evictOldestLocked() {
+func (ss *sessionStore) evictOldestLocked() []evictedSession {
 	var oldestKey string
 	var oldest time.Time
 	for k, e := range ss.m {
@@ -477,18 +580,21 @@ func (ss *sessionStore) evictOldestLocked() {
 		}
 	}
 	if oldestKey != "" {
-		ss.dropLocked(oldestKey)
+		ev := ss.dropLocked(oldestKey)
 		ss.evictions++
+		return ev
 	}
+	return nil
 }
 
 func (ss *sessionStore) sweep(now time.Time) int {
+	var evicted []evictedSession
 	ss.mu.Lock()
-	defer ss.mu.Unlock()
+	defer func() { ss.unlockAndNotify(evicted) }()
 	removed := 0
 	for k, e := range ss.m {
 		if now.After(e.expiresAt) {
-			ss.dropLocked(k)
+			evicted = append(evicted, ss.dropLocked(k)...)
 			removed++
 		}
 	}

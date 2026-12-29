@@ -136,7 +136,15 @@ func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key stri
 			Message: fmt.Sprintf("model %q is not allowed for this api key", model),
 		}
 	}
-	if !s.modelAllowed(r.Context(), model) {
+	allowed, discoveryErr := s.modelAllowed(r.Context(), model)
+	if discoveryErr != nil {
+		if tr != nil {
+			tr.setError("service_unavailable")
+		}
+		log.Printf("chat: free-model discovery failed: %v", discoveryErr)
+		return "", "", nil, &apiError{Status: http.StatusServiceUnavailable, Code: "service_unavailable", Message: "free-model discovery is unavailable"}
+	}
+	if !allowed {
 		if tr != nil {
 			tr.setError("model_not_allowed")
 		}
@@ -486,7 +494,6 @@ type openAIChatSink struct {
 	req     *chatRequest
 	id      string
 	created int64
-	started bool
 	failed  bool
 }
 
@@ -510,7 +517,6 @@ func (o *openAIChatSink) chunk(delta map[string]any, finish *string) {
 
 func (o *openAIChatSink) Start(id string, created int64) {
 	o.id, o.created = id, created
-	o.started = true
 	o.st.send("", map[string]any{
 		"id":      id,
 		"object":  "chat.completion.chunk",

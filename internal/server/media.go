@@ -625,9 +625,6 @@ func resolveMediaBatch(ctx context.Context, atts []chatImage, budget *mediaBudge
 	for i, att := range atts {
 		g := groupAt[i]
 		if g.err != nil {
-			if strict {
-				return nil, g.err
-			}
 			log.Printf("chat: skipping historical attachment #%d: %v", i+1, g.err)
 			continue
 		}
@@ -1043,17 +1040,91 @@ func isPublicMediaIP(ip net.IP) bool {
 	return true
 }
 
+// lookupMediaIPAddr resolves the destination before a proxied hop.
+// Tests may override it to avoid external DNS lookups.
+var lookupMediaIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func validateMediaURLTarget(ctx context.Context, u *url.URL, proxied bool) error {
+	if u == nil {
+		return errors.New("attachment fetch: missing URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("attachment fetch: unsupported URL scheme")
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return errors.New("attachment fetch: missing host")
+	}
+	if strings.Contains(host, "%") {
+		return fmt.Errorf("attachment fetch: address %q is not a public destination", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicMediaIP(ip) {
+			return fmt.Errorf("attachment fetch: address %s is not a public destination", ip)
+		}
+		return nil
+	}
+	if !proxied {
+		// The direct dialer's Control validates each actual destination IP.
+		return nil
+	}
+	addrs, err := lookupMediaIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("attachment fetch: resolve %q: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("attachment fetch: unresolved host %q", host)
+	}
+	for _, addr := range addrs {
+		if !isPublicMediaIP(addr.IP) {
+			return fmt.Errorf("attachment fetch: address %s is not a public destination", addr.IP)
+		}
+	}
+	return nil
+}
+
+type mediaProxyKey struct{}
+
+type mediaRoundTripper struct {
+	proxyFunc func(*http.Request) (*url.URL, error)
+	direct    *http.Transport
+	proxied   *http.Transport
+}
+
+func (rt *mediaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	var proxyURL *url.URL
+	if rt.proxyFunc != nil {
+		var err error
+		proxyURL, err = rt.proxyFunc(req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := validateMediaURLTarget(req.Context(), req.URL, proxyURL != nil); err != nil {
+		return nil, err
+	}
+	if proxyURL != nil {
+		ctx := context.WithValue(req.Context(), mediaProxyKey{}, proxyURL)
+		return rt.proxied.RoundTrip(req.WithContext(ctx))
+	}
+	return rt.direct.RoundTrip(req)
+}
+
 // mediaHTTP fetches remote attachment URLs from caller-supplied requests.
-// Reject private, loopback, CGNAT/Tailscale and link-local targets at dial
-// time so an API client cannot turn the gateway into an internal-network
-// scanner.
+// Reject private, loopback, CGNAT/Tailscale and link-local targets before
+// dialing (including when routed through a proxy and on every redirect hop),
+// and keep a dial-time Control check on direct connections against DNS rebinding.
 var mediaHTTP = newMediaHTTPClient()
 
 func newMediaHTTPClient() *http.Client {
-	tr := netutil.NewTransport(mediaFetchLimit)
-	// Fetch directly so the dial-time private-address check sees the real
-	// target rather than an outbound proxy.
-	tr.Proxy = nil
+	return newMediaHTTPClientWithProxy(http.ProxyFromEnvironment)
+}
+
+func newMediaHTTPClientWithProxy(proxyFunc func(*http.Request) (*url.URL, error)) *http.Client {
+	directTr := netutil.NewTransport(mediaFetchLimit)
+	directTr.Proxy = nil
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -1072,10 +1143,20 @@ func newMediaHTTPClient() *http.Client {
 			return nil
 		},
 	}
-	tr.DialContext = dialer.DialContext
+	directTr.DialContext = dialer.DialContext
+
+	proxiedTr := netutil.NewTransport(mediaFetchLimit)
+	proxiedTr.Proxy = func(req *http.Request) (*url.URL, error) {
+		return req.Context().Value(mediaProxyKey{}).(*url.URL), nil
+	}
+
 	return &http.Client{
-		Timeout:   mediaFetchTimeout,
-		Transport: tr,
+		Timeout: mediaFetchTimeout,
+		Transport: &mediaRoundTripper{
+			proxyFunc: proxyFunc,
+			direct:    directTr,
+			proxied:   proxiedTr,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("attachment fetch: too many redirects")
@@ -1318,13 +1399,6 @@ func sniffAttachmentMediaType(data []byte) string {
 	return sniffed
 }
 
-func sniffImageMediaType(data []byte) string {
-	if mt := sniffAttachmentMediaType(data); strings.HasPrefix(mt, "image/") {
-		return mt
-	}
-	return sniffAttachmentMediaType(data)
-}
-
 func isMimeToken(s string) bool {
 	if s == "" {
 		return false
@@ -1512,24 +1586,15 @@ func (s *Server) uploadTurnMedia(ctx context.Context, apiKey string, media []res
 	}
 	wg.Wait()
 	out := make([]uploadedTurnFile, 0, len(unique))
-	seen := make(map[[32]byte]bool, len(unique))
-	for _, m := range media {
-		sum := mediaContentDigest(m.MediaType, m.Data)
-		if seen[sum] {
-			continue
-		}
-		seen[sum] = true
-		res := results[sum]
+	for _, u := range unique {
+		res := results[u.key]
 		if res.err != nil {
 			return nil, res.err
 		}
 		if res.file.FileID == "" {
-			return nil, fmt.Errorf("upload %s: empty file reference", m.Filename)
+			return nil, fmt.Errorf("upload %s: empty file reference", u.media.Filename)
 		}
-		base := res.file
-		base.Name = m.Filename
-		base.MediaType = m.MediaType
-		out = append(out, base)
+		out = append(out, res.file)
 	}
 	return out, nil
 }

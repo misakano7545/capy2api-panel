@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"sync"
@@ -234,17 +235,21 @@ func (s *Server) modelFilter(model string) string {
 	return model
 }
 
-// refreshModels refreshes stale account caches, single-flight. It is used both
-// by background refresher and on-demand discovery.
+// refreshModels refreshes stale account caches, single-flight per adsOnly mode.
+// It is used both by background refresher and on-demand discovery.
 func (s *Server) refreshModels(ctx context.Context, adsOnly bool) error {
+	slot := 0
+	if adsOnly {
+		slot = 1
+	}
 	s.refreshMu.Lock()
-	if s.refreshing {
-		ch := s.refreshCh
+	if s.refresh[slot].active {
+		ch := s.refresh[slot].ch
 		s.refreshMu.Unlock()
 		select {
 		case <-ch:
 			s.refreshMu.Lock()
-			err := s.refreshErr
+			err := s.refresh[slot].err
 			s.refreshMu.Unlock()
 			return err
 		case <-ctx.Done():
@@ -256,9 +261,9 @@ func (s *Server) refreshModels(ctx context.Context, adsOnly bool) error {
 		s.refreshMu.Unlock()
 		return nil
 	}
-	s.refreshing = true
+	s.refresh[slot].active = true
 	ch := make(chan struct{})
-	s.refreshCh = ch
+	s.refresh[slot].ch = ch
 	s.refreshMu.Unlock()
 
 	var firstErr error
@@ -278,8 +283,8 @@ func (s *Server) refreshModels(ctx context.Context, adsOnly bool) error {
 	}
 
 	s.refreshMu.Lock()
-	s.refreshing = false
-	s.refreshErr = firstErr
+	s.refresh[slot].active = false
+	s.refresh[slot].err = firstErr
 	close(ch)
 	s.refreshMu.Unlock()
 	return firstErr
@@ -339,24 +344,30 @@ func (s *Server) recordModelErr(uid string, adsOnly bool, err error) {
 }
 
 // refreshFreeOnDemand refreshes the free-model cache if it is stale/empty.
-func (s *Server) refreshFreeOnDemand(ctx context.Context) {
+func (s *Server) refreshFreeOnDemand(ctx context.Context) error {
 	free, lastAt, _ := s.models.mergedFree()
 	if len(free) > 0 && s.models.fresh(lastAt, time.Now()) {
-		return
+		return nil
 	}
-	if s.pool.Count() == 0 {
-		return
+	if s.pool == nil || s.pool.Count() == 0 {
+		return nil
 	}
-	_ = s.refreshModels(ctx, true)
+	return s.refreshModels(ctx, true)
 }
 
 // freeModels returns the union of cached free-model sets, refreshing when
 // stale. Discovery failures preserve the old cache.
 func (s *Server) freeModels(ctx context.Context) ([]upstream.FreeModel, error) {
-	s.refreshFreeOnDemand(ctx)
-	free, _, err := s.models.mergedFree()
+	refreshErr := s.refreshFreeOnDemand(ctx)
+	free, at, err := s.models.mergedFree()
 	if len(free) > 0 {
 		return free, nil
+	}
+	if refreshErr != nil {
+		return nil, refreshErr
+	}
+	if err == nil && at.IsZero() {
+		err = errors.New("no free-model discovery result")
 	}
 	return free, err
 }
@@ -400,35 +411,29 @@ func containsFree(list []upstream.FreeModel, id string) bool {
 //  3. otherwise pass everything through.
 //
 // models.allow_unknown bypasses the restriction in all cases.
-func (s *Server) modelAllowed(ctx context.Context, id string) bool {
+func (s *Server) modelAllowed(ctx context.Context, id string) (bool, error) {
 	m := s.cfg.ModelsSnapshot()
 	if m.AllowUnknown {
-		return true
+		return true, nil
 	}
 	if len(m.Allow) > 0 {
 		for _, a := range m.Allow {
 			if a == id {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 	if !m.AdsOnly {
-		return true
+		return true, nil
 	}
-	free, lastAt, err := s.models.mergedFree()
+	// A known free model remains usable if discovery is temporarily down.
+	free, _, _ := s.models.mergedFree()
 	if containsFree(free, id) {
-		return true
+		return true, nil
 	}
-	if len(free) == 0 || !s.models.fresh(lastAt, time.Now()) {
-		_ = s.refreshModels(ctx, true)
-		free, _, err = s.models.mergedFree()
-	}
-	if err != nil || len(free) == 0 {
-		// Discovery failed: fail open rather than lock every client out.
-		return true
-	}
-	return containsFree(free, id)
+	free, err := s.freeModels(ctx)
+	return containsFree(free, id), err
 }
 
 // Model capability boundaries (text/image/reasoning support) are declared by
@@ -475,10 +480,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if policy.AdsOnly {
 		free, err := s.freeModels(r.Context())
 		if err != nil && len(free) == 0 {
-			log.Printf("models: free discovery failed, serving default only: %v", err)
-			if s.cfg.Upstream.DefaultModel != "" {
-				free = []upstream.FreeModel{{ID: s.cfg.Upstream.DefaultModel, Name: s.cfg.Upstream.DefaultModel}}
-			}
+			log.Printf("models: free discovery failed: %v", err)
+			writeErr(w, http.StatusServiceUnavailable, "service_unavailable", "free-model discovery is unavailable")
+			return
 		}
 		data := make([]map[string]any, 0, len(free))
 		for _, f := range free {
@@ -546,7 +550,11 @@ func (s *Server) handleModelByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if policy.AdsOnly {
-		free, _ := s.freeModels(r.Context())
+		free, err := s.freeModels(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusServiceUnavailable, "service_unavailable", "free-model discovery is unavailable")
+			return
+		}
 		for _, f := range free {
 			if f.ID == id {
 				obj := s.modelObject(f.ID, f.Name, created)

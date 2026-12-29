@@ -59,11 +59,11 @@ func TestExitInfoRegionKeyAndLabel(t *testing.T) {
 		}
 	}
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
-	got := classifyExit([]byte(`{"status":"success","query":"203.0.113.7","country":"中国","countryCode":"cn","regionName":"广东","city":"深圳","isp":"Example","hosting":false}`), now)
+	got := classifyExit([]byte(`{"success":true,"ip":"203.0.113.7","country":"中国","country_code":"cn","region":"广东","city":"深圳","connection":{"isp":"Example"}}`), now)
 	if got.Region != "广东" || got.City != "深圳" || got.RegionKey() != "CN|广东" {
 		t.Fatalf("classifyExit 没有保留省市: %+v", got)
 	}
-	tw := classifyExit([]byte(`{"status":"success","query":"203.0.113.8","country":"中華民國","countryCode":"tw","regionName":"臺灣省 or 台灣省","city":"臺北市","hosting":false}`), now)
+	tw := classifyExit([]byte(`{"success":true,"ip":"203.0.113.8","country":"中華民國","country_code":"tw","region":"臺灣省 or 台灣省","city":"臺北市"}`), now)
 	if tw.Country != "台湾" || tw.RegionKey() != "TW" || tw.RegionLabel() != "台湾" {
 		t.Fatalf("classifyExit 台湾应按地区级分组并统一国家名: %+v", tw)
 	}

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -446,10 +445,9 @@ type toolGate struct {
 	emitTools func([]openAIToolCall) error
 	onToken   func()
 
-	buf         strings.Builder
-	decided     bool
-	textEmitted bool
-	toolCalls   int
+	buf       strings.Builder
+	decided   bool
+	toolCalls int
 }
 
 func newToolGate(specs []toolSpec, emitText func(string) error, emitTools func([]openAIToolCall) error, onToken func()) *toolGate {
@@ -483,7 +481,6 @@ func (g *toolGate) Write(chunk string) error {
 		return nil
 	}
 	if g.decided {
-		g.textEmitted = true
 		if g.emitText == nil {
 			return nil
 		}
@@ -494,7 +491,6 @@ func (g *toolGate) Write(chunk string) error {
 		g.decided = true
 		text := g.buf.String()
 		g.buf.Reset()
-		g.textEmitted = true
 		if g.emitText != nil {
 			return g.emitText(text)
 		}
@@ -523,7 +519,6 @@ func (g *toolGate) Finish() error {
 			return nil
 		}
 		g.decided = true
-		g.textEmitted = true
 		if g.emitText != nil {
 			return g.emitText(text)
 		}
@@ -546,7 +541,6 @@ func (g *toolGate) Finish() error {
 		return invalidTool("tool_choice requires a tool call, but the model answered in plain text")
 	}
 	g.decided = true
-	g.textEmitted = true
 	if g.emitText != nil {
 		return g.emitText(text)
 	}
@@ -775,111 +769,7 @@ func normalizeArguments(raw json.RawMessage) (string, error) {
 }
 
 func validateToolArguments(spec toolSpec, argsJSON string) error {
-	if len(bytes.TrimSpace(spec.Parameters)) == 0 {
-		return nil
-	}
-	var schema struct {
-		Required             []string                   `json:"required"`
-		Properties           map[string]json.RawMessage `json:"properties"`
-		AdditionalProperties json.RawMessage            `json:"additionalProperties"`
-	}
-	if err := json.Unmarshal(spec.Parameters, &schema); err != nil {
-		return nil // an unusable schema should not block tool calls
-	}
-	var args map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return errors.New("arguments must be a JSON object")
-	}
-	for _, name := range schema.Required {
-		if _, ok := args[name]; !ok {
-			return fmt.Errorf("missing required argument %q", name)
-		}
-	}
-	denyExtra := strings.TrimSpace(string(schema.AdditionalProperties)) == "false"
-	for name, raw := range args {
-		prop, ok := schema.Properties[name]
-		if !ok {
-			if denyExtra {
-				return fmt.Errorf("unexpected argument %q", name)
-			}
-			continue
-		}
-		var ps struct {
-			Type json.RawMessage   `json:"type"`
-			Enum []json.RawMessage `json:"enum"`
-		}
-		if json.Unmarshal(prop, &ps) != nil {
-			continue
-		}
-		if typ := schemaTypeName(ps.Type); typ != "" && !matchesJSONType(raw, typ) {
-			return fmt.Errorf("argument %q must be of type %s", name, typ)
-		}
-		if len(ps.Enum) > 0 && !matchesEnum(raw, ps.Enum) {
-			return fmt.Errorf("argument %q must be one of the allowed values", name)
-		}
-	}
-	return nil
-}
-
-func schemaTypeName(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	var list []string
-	if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
-		// Union types (for example ["string","null"]) are accepted when any
-		// listed type matches; the caller only checks one, so skip strictness.
-		return ""
-	}
-	return ""
-}
-
-func matchesJSONType(raw json.RawMessage, typ string) bool {
-	t := bytes.TrimSpace(raw)
-	if len(t) == 0 {
-		return typ == "null"
-	}
-	switch typ {
-	case "object":
-		return t[0] == '{'
-	case "array":
-		return t[0] == '['
-	case "string":
-		return t[0] == '"'
-	case "boolean":
-		return string(t) == "true" || string(t) == "false"
-	case "null":
-		return string(t) == "null"
-	case "number", "integer":
-		var f float64
-		if json.Unmarshal(t, &f) != nil {
-			return false
-		}
-		if typ == "integer" {
-			return f == math.Trunc(f)
-		}
-		return true
-	}
-	return true
-}
-
-func matchesEnum(raw json.RawMessage, options []json.RawMessage) bool {
-	var val any
-	if json.Unmarshal(raw, &val) != nil {
-		return false
-	}
-	got, _ := json.Marshal(val)
-	for _, opt := range options {
-		var ov any
-		if json.Unmarshal(opt, &ov) == nil {
-			want, _ := json.Marshal(ov)
-			if bytes.Equal(got, want) {
-				return true
-			}
-		}
-	}
-	return false
+	return validateToolArgsSchema(spec.Parameters, json.RawMessage(argsJSON))
 }
 
 func toolCorrectionPrompt(specs []toolSpec, reason string) string {

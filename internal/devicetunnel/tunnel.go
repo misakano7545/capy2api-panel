@@ -93,7 +93,6 @@ type Runtime struct {
 
 	mu      sync.Mutex
 	conn    *websocket.Conn
-	ready   bool
 	online  bool
 	lastErr error
 	// streams accumulates an in-flight request keyed by stream id.
@@ -103,8 +102,9 @@ type Runtime struct {
 	// shows up, and an always-empty list stalls turn startup for seconds.
 	worktrees map[string]worktreeRecord
 	// readyCh is closed when Capy acknowledges the hello.
-	readyCh   chan struct{}
-	readyOnce sync.Once
+	readyCh chan struct{}
+	// writeMu serializes concurrent workspace file mutations (write/edit/fileWrite).
+	writeMu sync.Mutex
 }
 
 type stream struct {
@@ -178,6 +178,7 @@ func (r *Runtime) LastError() string {
 // A dropped tunnel makes the device offline from Capy's point of view, so this
 // keeps retrying rather than giving up: the whole point is to stay present.
 func (r *Runtime) Run(ctx context.Context) error {
+	defer r.setOffline(nil)
 	backoff := time.Second
 	for {
 		err := r.serveOnce(ctx)
@@ -200,15 +201,22 @@ func (r *Runtime) Run(ctx context.Context) error {
 func (r *Runtime) setOffline(err error) {
 	r.mu.Lock()
 	r.online = false
-	r.ready = false
 	r.lastErr = err
 	r.conn = nil
-	r.mu.Unlock()
 	// A fresh run needs a fresh readiness signal.
-	r.readyOnce = sync.Once{}
-	r.mu.Lock()
 	r.readyCh = make(chan struct{})
+	clear(r.streams)
 	r.mu.Unlock()
+}
+
+func (r *Runtime) signalReady() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	select {
+	case <-r.readyCh:
+	default:
+		close(r.readyCh)
+	}
 }
 
 func (r *Runtime) serveOnce(ctx context.Context) error {
@@ -240,6 +248,8 @@ func (r *Runtime) serveOnce(ctx context.Context) error {
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.CloseNow()
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
 
 	// Capy sends pings; allow a generous idle window but let the reader notice
 	// a dead peer reasonably quickly.
@@ -249,35 +259,39 @@ func (r *Runtime) serveOnce(ctx context.Context) error {
 	r.conn = conn
 	r.mu.Unlock()
 
-	if err := r.sendHello(ctx); err != nil {
+	if err := r.sendHello(connCtx); err != nil {
 		return err
 	}
+
+	r.mu.Lock()
+	readyCh := r.readyCh
+	r.mu.Unlock()
 
 	// Read first, then judge readiness. Waiting for session-config before
 	// entering the read loop deadlocks: that frame can only arrive through it.
 	go func() {
 		select {
-		case <-r.readyCh:
+		case <-readyCh:
 		case <-time.After(20 * time.Second):
 			r.opts.Logger.Printf("device tunnel: no session-config after 20s; still reading")
-		case <-ctx.Done():
+		case <-connCtx.Done():
 		}
 	}()
 
 	var readyOnce sync.Once
 	for {
-		typ, data, err := conn.Read(ctx)
+		typ, data, err := conn.Read(connCtx)
 		if err != nil {
 			return err
 		}
 		switch typ {
 		case websocket.MessageText:
-			if err := r.onControl(ctx, data); err != nil {
+			if err := r.onControl(connCtx, data); err != nil {
 				return err
 			}
 			// onControl closes readyCh on session-config.
 			select {
-			case <-r.readyCh:
+			case <-readyCh:
 				readyOnce.Do(func() {
 					r.mu.Lock()
 					r.online = true
@@ -367,7 +381,7 @@ func (r *Runtime) onControl(ctx context.Context, data []byte) error {
 		if err := r.sendJSON(ctx, map[string]string{"type": "ready"}); err != nil {
 			return err
 		}
-		r.readyOnce.Do(func() { close(r.readyCh) })
+		r.signalReady()
 		return nil
 
 	case "open":
@@ -382,7 +396,7 @@ func (r *Runtime) onControl(ctx context.Context, data []byte) error {
 		delete(r.streams, f.StreamID)
 		r.mu.Unlock()
 		if st != nil {
-			go r.answer(context.WithoutCancel(ctx), f.StreamID, st)
+			go r.answer(ctx, f.StreamID, st)
 		}
 		return nil
 	}

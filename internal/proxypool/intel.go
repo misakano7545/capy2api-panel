@@ -4,20 +4,20 @@
 // 这两件事要分开：是某个号的行为触发，还是同一个机房的多个出口一起被降权——后者只能
 // 从出口画像看出来（多个不同账号、不同出口、同一个 ASN/机房）。
 //
-// 一个请求就够：ip-api 的 hosting 标志即「住宅 / 机房」之分。它是**启发式**（宣布这段
-// 地址的网络被标为机房），不是注册事实，所以 ISP/ASN 一并存下来给运维自己判。查询失败
-// 记 unknown（空值），绝不猜——一个查不到归属的代理照样能跑流量。
+// 通过 HTTPS 查询 ipwho.is，防止代理节点在明文 HTTP 上中间人篡改出口元数据。
+// ipwho.is 不提供住宅/机房布尔标志，因此只对明确属于云/机房/托管商的 ISP/Org
+// 启发式标为 datacenter，其余保持空值（未知），绝不猜成住宅；ISP/ASN 一并存下来
+// 给运维自己判。查询失败记 unknown（空值）——一个查不到归属的代理照样能跑流量。
 //
 // 两条约束：
 //   - **经被描述的那个代理去查**：查询的意义就是「这个代理的出口是谁」，直连查到的永远是
 //     网关自己的 IP（每个节点都显示同一个地址），还把网关的真实 IP 报给了第三方；
 //   - 由 features.proxy_exit_lookup 控制（热生效，缺省开启）：每个节点每 6 小时一次
-//     第三方请求，不想让代理节点访问 ip-api 时显式写 false。
+//     第三方请求，不想让代理节点访问 ipwho.is 时显式写 false。
 //
-// 注意 ip-api 免费档只有明文 HTTP：请求经代理发出，代理运营方能看到、也能改这份回包。
 // 画像是启发式的观测数据，不参与健康判定或冷却；只有用户显式选择「按地区自动分配」
 // 时才把国家/省级地区当作分池条件，查不到归属的节点归「未知地区」不参与分配。
-// 港澳台新按国家/地区级分组：ip-api 对这些地方的 regionName 会给出区/县/英文名，
+// 港澳台新按国家/地区级分组：上游对这些地方的 region 会给出区/县/英文名，
 // 按省级拆会把同一个地区拆成多个组。
 package proxypool
 
@@ -27,14 +27,14 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// intelURL ip-api 一次查询同时给出退出 IP 与其归属（fields 只取要用的，省流量）。
+// intelURL 使用免 key 的 HTTPS 接口一次查询退出 IP 与其归属，避免代理节点 MITM 篡改。
 // var 而非 const：包内测试指向本地 httptest 服务，不碰外网。
-var intelURL = "http://ip-api.com/json/?lang=zh-CN" +
-	"&fields=status,message,query,country,countryCode,regionName,city,isp,org,as,hosting"
+var intelURL = "https://ipwho.is/"
 
 // intelTTL 出口画像的缓存时长：出口 IP 不会天天换，但换机房/换节点是常事；太短会把
 // 每次健康探测都变成两次请求，太长则换出口后一直显示旧画像。
@@ -45,17 +45,17 @@ type ExitInfo struct {
 	IP          string `json:"ip,omitempty"`
 	Country     string `json:"country,omitempty"`
 	CountryCode string `json:"country_code,omitempty"`
-	// Region / City 省级地区与城市（ip-api 的 regionName / city），界面按「国家 + 地区」自动分组。
+	// Region / City 省级地区与城市，界面按「国家 + 地区」自动分组。
 	Region string `json:"region,omitempty"`
 	City   string `json:"city,omitempty"`
-	// Kind 地址类型：residential / datacenter；空 = 上游没给 hosting 标志。
+	// Kind 地址类型：datacenter（能从 ISP/Org 明确识别机房/云商时）；空 = 未知。
 	Kind string    `json:"ip_type,omitempty"`
 	ISP  string    `json:"isp,omitempty"`
 	ASN  string    `json:"asn,omitempty"`
 	At   time.Time `json:"at,omitempty"`
 }
 
-// regionCountryLabel 这些地区面积小、ip-api 的省级字段实际是区/县或英文名，按国家级
+// regionCountryLabel 这些地区面积小、上游的省级字段实际是区/县或英文名，按国家级
 // 分组更稳定；同时把国家名统一成面板常用的写法。
 func regionCountryLabel(cc string) (string, bool) {
 	switch strings.ToUpper(strings.TrimSpace(cc)) {
@@ -124,52 +124,133 @@ func (e ExitInfo) fresh(now time.Time) bool {
 	return !e.At.IsZero() && now.Sub(e.At) < intelTTL
 }
 
-// classifyExit 把一次 ip-api 回包转成出口画像。
-//
-// 任何不可用的形态（status 不是 success、hosting 既不是 true 也不是 false）都回空值，
-// 不按「大概率是住宅」之类猜。
-func classifyExit(raw []byte, now time.Time) ExitInfo {
-	var p struct {
-		Status      string `json:"status"`
-		Query       string `json:"query"`
-		Country     string `json:"country"`
-		CountryCode string `json:"countryCode"`
-		RegionName  string `json:"regionName"`
-		City        string `json:"city"`
-		ISP         string `json:"isp"`
-		Org         string `json:"org"`
-		AS          string `json:"as"`
-		Hosting     *bool  `json:"hosting"`
+// datacenterHints 仅匹配明确表示云商、托管或机房的 ISP/Org 关键词；
+// 无法确定时一律留空，绝不反推为住宅。
+var datacenterHints = []string{
+	"hosting",
+	"datacenter",
+	"data center",
+	"cloud",
+	"vps",
+	"colocation",
+	"amazon",
+	"aws",
+	"digitalocean",
+	"hetzner",
+	"vultr",
+	"linode",
+	"ovh",
+	"cloudflare",
+	"alibaba",
+	"aliyun",
+	"choopa",
+	"leaseweb",
+	"contabo",
+	"scaleway",
+	"rackspace",
+	"equinix",
+}
+
+func inferExitKind(isp, org string) string {
+	combined := strings.ToLower(strings.TrimSpace(isp + " " + org))
+	if combined == "" {
+		return ""
 	}
-	if json.Unmarshal(raw, &p) != nil || p.Status != "success" {
-		return ExitInfo{}
-	}
-	kind := ""
-	if p.Hosting != nil {
-		if *p.Hosting {
-			kind = "datacenter"
-		} else {
-			kind = "residential"
+	for _, hint := range datacenterHints {
+		if strings.Contains(combined, hint) {
+			return "datacenter"
 		}
 	}
-	isp := strings.TrimSpace(p.ISP)
-	if isp == "" {
-		isp = strings.TrimSpace(p.Org)
+	return ""
+}
+
+func parseASN(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
 	}
-	country := strings.TrimSpace(p.Country)
+	if n, err := strconv.Atoi(trimmed); err == nil {
+		if n > 0 {
+			return "AS" + strconv.Itoa(n)
+		}
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		if n > 0 {
+			return "AS" + strconv.Itoa(n)
+		}
+		return ""
+	}
+	if strings.HasPrefix(strings.ToUpper(s), "AS") {
+		rest := strings.TrimSpace(s[2:])
+		if rest == "" {
+			return ""
+		}
+		if n, err := strconv.Atoi(rest); err == nil {
+			if n > 0 {
+				return "AS" + strconv.Itoa(n)
+			}
+			return ""
+		}
+		return "AS" + rest
+	}
+	return s
+}
+
+// classifyExit 把一次 ipwho.is 出口情报回包转成出口画像。
+//
+// 任何不可用的形态（success 不为 true、非合法 JSON）都回空值；
+// ipwho.is 无法明确识别为机房时 Kind 留空，不按「大概率是住宅」之类猜。
+func classifyExit(raw []byte, now time.Time) ExitInfo {
+	var p struct {
+		Success     bool   `json:"success"`
+		IP          string `json:"ip"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		Region      string `json:"region"`
+		City        string `json:"city"`
+		Connection  struct {
+			ASN json.RawMessage `json:"asn"`
+			Org string          `json:"org"`
+			ISP string          `json:"isp"`
+		} `json:"connection"`
+	}
+	if json.Unmarshal(raw, &p) != nil || !p.Success {
+		return ExitInfo{}
+	}
+
 	cc := strings.ToUpper(strings.TrimSpace(p.CountryCode))
+	isp := strings.TrimSpace(p.Connection.ISP)
+	org := strings.TrimSpace(p.Connection.Org)
+	if isp == "" {
+		isp = org
+	}
+	asn := parseASN(p.Connection.ASN)
+	if asn != "" && org != "" && !strings.Contains(asn, " ") {
+		asn += " " + org
+	}
+
+	country := strings.TrimSpace(p.Country)
 	if label, ok := regionCountryLabel(cc); ok {
 		country = label
 	}
 	return ExitInfo{
-		IP:          strings.TrimSpace(p.Query),
+		IP:          strings.TrimSpace(p.IP),
 		Country:     country,
 		CountryCode: cc,
-		Region:      strings.TrimSpace(p.RegionName),
+		Region:      strings.TrimSpace(p.Region),
 		City:        strings.TrimSpace(p.City),
-		Kind:        kind,
+		Kind:        inferExitKind(isp, org),
 		ISP:         isp,
-		ASN:         strings.TrimSpace(p.AS),
+		ASN:         asn,
 		At:          now,
 	}
 }
@@ -202,7 +283,7 @@ func fetchExitInfo(ctx context.Context, tr http.RoundTripper) ExitInfo {
 	}
 	info := classifyExit(body, now)
 	if info.At.IsZero() {
-		info.At = now // 回包说 status != success：同样是「查过了，不知道」
+		info.At = now // 回包说 success != true：同样是「查过了，不知道」
 	}
 	return info
 }
@@ -230,13 +311,12 @@ func (m *Manager) setExitLocked(id string, info ExitInfo) {
 	prev := m.exit[id]
 	m.exit[id] = info
 	if prev.IP != info.IP {
-		kind := map[string]string{"residential": "住宅", "datacenter": "机房"}[info.Kind]
 		parts := []string{info.IP}
 		if info.Country != "" {
 			parts = append(parts, info.Country)
 		}
-		if kind != "" {
-			parts = append(parts, kind)
+		if info.Kind == "datacenter" {
+			parts = append(parts, "机房")
 		}
 		if info.ISP != "" {
 			parts = append(parts, info.ISP)

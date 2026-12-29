@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -486,38 +487,45 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func responsesItemID(prefix, respID string, index int) string {
+	return fmt.Sprintf("%s_%s_%d", prefix, strings.TrimPrefix(respID, "resp_"), index)
+}
+
+func responsesReasoningItem(id, status, text string) map[string]any {
+	return map[string]any{"id": id, "type": "reasoning", "status": status,
+		"summary": []map[string]any{{"type": "summary_text", "text": text}}}
+}
+
+func responsesTextItem(id, status, text string) map[string]any {
+	return map[string]any{"id": id, "type": "message", "status": status, "role": "assistant",
+		"content": []map[string]any{{"type": "output_text", "text": text, "annotations": []any{}}}}
+}
+
 func responsesMessageResponse(model string, out blockingResult) map[string]any {
-	id := "resp_" + nowString()
+	id := "resp_" + rand.Text()
 	resp := responsesBaseResponse(id, model, time.Now().Unix(), "completed")
-	output := make([]any, 0, 1+len(out.ToolCalls))
+	output := make([]any, 0, 2+len(out.ToolCalls))
+	if out.Reasoning != "" && !out.ReasoningFallback {
+		output = append(output, responsesReasoningItem(responsesItemID("rs", id, len(output)), "completed", out.Reasoning))
+	}
 	if out.Text != "" {
-		output = append(output, map[string]any{
-			"id":     "msg_" + nowString(),
-			"type":   "message",
-			"status": "completed",
-			"role":   "assistant",
-			"content": []map[string]any{{
-				"type":        "output_text",
-				"text":        out.Text,
-				"annotations": []any{},
-			}},
-		})
+		output = append(output, responsesTextItem(responsesItemID("msg", id, len(output)), "completed", out.Text))
 	}
 	for _, tc := range out.ToolCalls {
-		output = append(output, responsesFunctionCallItem(tc, true))
+		output = append(output, responsesFunctionCallItem(responsesItemID("fc", id, len(output)), tc, true))
 	}
 	resp["output"] = output
 	resp["usage"] = out.usage.responses()
 	return resp
 }
 
-func responsesFunctionCallItem(tc openAIToolCall, completed bool) map[string]any {
+func responsesFunctionCallItem(id string, tc openAIToolCall, completed bool) map[string]any {
 	status := "in_progress"
 	if completed {
 		status = "completed"
 	}
 	return map[string]any{
-		"id":        "fc_" + strings.TrimPrefix(tc.ID, "call_"),
+		"id":        id,
 		"type":      "function_call",
 		"status":    status,
 		"call_id":   tc.ID,
@@ -528,21 +536,25 @@ func responsesFunctionCallItem(tc openAIToolCall, completed bool) map[string]any
 
 // responsesSink renders the shared stream as OpenAI Responses SSE events.
 type responsesSink struct {
-	req       *chatRequest
-	st        *sseStream
-	model     string
-	id        string
-	created   int64
-	seq       int
-	output    []any
-	textOpen  bool
-	textID    string
-	textIndex int
-	textBuf   strings.Builder
-	failed    bool
-	completed bool
-	failCode  string
-	failMsg   string
+	req         *chatRequest
+	st          *sseStream
+	model       string
+	id          string
+	created     int64
+	seq         int
+	output      []any
+	reasonOpen  bool
+	reasonID    string
+	reasonIndex int
+	reasonBuf   strings.Builder
+	textOpen    bool
+	textID      string
+	textIndex   int
+	textBuf     strings.Builder
+	failed      bool
+	completed   bool
+	failCode    string
+	failMsg     string
 }
 
 func newResponsesSink(st *sseStream, model string) *responsesSink {
@@ -568,22 +580,88 @@ func (rs *responsesSink) snapshot(status string, output []any) map[string]any {
 }
 
 func (rs *responsesSink) Start(_ string, created int64) {
-	rs.id = "resp_" + nowString()
+	rs.id = "resp_" + rand.Text()
 	rs.created = created
 	rs.send("response.created", map[string]any{"response": rs.snapshot("in_progress", []any{})})
 	rs.send("response.in_progress", map[string]any{"response": rs.snapshot("in_progress", []any{})})
 }
 
-func (rs *responsesSink) Reasoning(string) error { return nil }
+func (rs *responsesSink) openReasoning() {
+	if rs.reasonOpen {
+		return
+	}
+	rs.finalizeText()
+	rs.reasonOpen = true
+	rs.reasonIndex = len(rs.output)
+	rs.reasonID = responsesItemID("rs", rs.id, rs.reasonIndex)
+	rs.send("response.output_item.added", map[string]any{
+		"output_index": rs.reasonIndex,
+		"item": map[string]any{
+			"id":      rs.reasonID,
+			"type":    "reasoning",
+			"status":  "in_progress",
+			"summary": []any{},
+		},
+	})
+	rs.send("response.reasoning_summary_part.added", map[string]any{
+		"item_id":       rs.reasonID,
+		"output_index":  rs.reasonIndex,
+		"summary_index": 0,
+		"part":          map[string]any{"type": "summary_text", "text": ""},
+	})
+}
+
+func (rs *responsesSink) closeReasoning() {
+	if !rs.reasonOpen {
+		return
+	}
+	text := rs.reasonBuf.String()
+	rs.send("response.reasoning_summary_text.done", map[string]any{
+		"item_id":       rs.reasonID,
+		"output_index":  rs.reasonIndex,
+		"summary_index": 0,
+		"text":          text,
+	})
+	part := map[string]any{"type": "summary_text", "text": text}
+	rs.send("response.reasoning_summary_part.done", map[string]any{
+		"item_id":       rs.reasonID,
+		"output_index":  rs.reasonIndex,
+		"summary_index": 0,
+		"part":          part,
+	})
+	item := responsesReasoningItem(rs.reasonID, "completed", text)
+	rs.send("response.output_item.done", map[string]any{
+		"output_index": rs.reasonIndex,
+		"item":         item,
+	})
+	rs.output = append(rs.output, item)
+	rs.reasonOpen = false
+	rs.reasonBuf.Reset()
+}
+
+func (rs *responsesSink) Reasoning(delta string) error {
+	if delta == "" {
+		return nil
+	}
+	rs.openReasoning()
+	rs.reasonBuf.WriteString(delta)
+	rs.send("response.reasoning_summary_text.delta", map[string]any{
+		"item_id":       rs.reasonID,
+		"output_index":  rs.reasonIndex,
+		"summary_index": 0,
+		"delta":         delta,
+	})
+	return nil
+}
 
 func (rs *responsesSink) openText() {
 	if rs.textOpen {
 		return
 	}
+	rs.closeReasoning()
 	rs.textOpen = true
-	rs.textID = "msg_" + nowString()
 	rs.textIndex = len(rs.output)
-	rs.textBuf.Reset()
+	rs.textID = responsesItemID("msg", rs.id, rs.textIndex)
 	rs.send("response.output_item.added", map[string]any{
 		"output_index": rs.textIndex,
 		"item": map[string]any{
@@ -620,13 +698,7 @@ func (rs *responsesSink) finalizeText() {
 		"content_index": 0,
 		"part":          part,
 	})
-	item := map[string]any{
-		"id":      rs.textID,
-		"type":    "message",
-		"status":  "completed",
-		"role":    "assistant",
-		"content": []any{part},
-	}
+	item := responsesTextItem(rs.textID, "completed", text)
 	rs.send("response.output_item.done", map[string]any{
 		"output_index": rs.textIndex,
 		"item":         item,
@@ -652,12 +724,13 @@ func (rs *responsesSink) Content(text string) error {
 }
 
 func (rs *responsesSink) ToolCalls(calls []openAIToolCall) error {
+	rs.closeReasoning()
 	rs.finalizeText()
 	for _, tc := range calls {
 		idx := len(rs.output)
-		item := responsesFunctionCallItem(tc, false)
+		itemID := responsesItemID("fc", rs.id, idx)
+		item := responsesFunctionCallItem(itemID, tc, false)
 		item["arguments"] = ""
-		itemID, _ := item["id"].(string)
 		rs.send("response.output_item.added", map[string]any{
 			"output_index": idx,
 			"item":         item,
@@ -676,7 +749,7 @@ func (rs *responsesSink) ToolCalls(calls []openAIToolCall) error {
 			"output_index": idx,
 			"arguments":    args,
 		})
-		done := responsesFunctionCallItem(tc, true)
+		done := responsesFunctionCallItem(itemID, tc, true)
 		rs.send("response.output_item.done", map[string]any{
 			"output_index": idx,
 			"item":         done,
@@ -698,12 +771,20 @@ func (rs *responsesSink) Error(code, msg string) {
 
 func (rs *responsesSink) Finish(reason string) {
 	if rs.failed {
-		resp := rs.snapshot("failed", rs.output)
+		output := rs.output
+		if rs.reasonOpen {
+			output = append(output, responsesReasoningItem(rs.reasonID, "incomplete", rs.reasonBuf.String()))
+		}
+		if rs.textOpen {
+			output = append(output, responsesTextItem(rs.textID, "incomplete", rs.textBuf.String()))
+		}
+		resp := rs.snapshot("failed", output)
 		resp["error"] = map[string]any{"code": rs.failCode, "message": rs.failMsg}
 		rs.send("response.failed", map[string]any{"response": resp})
 		return
 	}
 	rs.completed = true
+	rs.closeReasoning()
 	rs.finalizeText()
 	resp := rs.snapshot("completed", rs.output)
 	var usage turnUsage

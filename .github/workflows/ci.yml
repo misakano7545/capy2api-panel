@@ -32,8 +32,8 @@ jobs:
       - name: Test
         run: go test ./...
 
-      - name: Race test core packages
-        run: go test -race ./internal/server ./internal/realtime ./internal/upstream
+      - name: Race test internal packages
+        run: go test -race ./internal/...
 
-      - name: Build server
-        run: go build ./cmd/server
+      - name: Build binaries
+        run: go build ./cmd/server ./cmd/import ./cmd/verify

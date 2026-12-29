@@ -1,5 +1,5 @@
 {
-  "listen": ":8791",
+  "listen": "127.0.0.1:8791",
   "api_key": "",
   "api_keys": [
     {
@@ -87,7 +87,7 @@
     ]
   },
   "device_tunnel": {
-    "enabled": false,
+    "enabled": true,
     "allow_bash": false,
     "worktree_base": "",
     "worktree_ttl": "24h",

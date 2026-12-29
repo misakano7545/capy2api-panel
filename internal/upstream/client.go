@@ -321,8 +321,11 @@ func (c *Client) ListModels(ctx context.Context, jwt string) ([]Model, error) {
 		return nil, statusErr("GET /app/models", st, body)
 	}
 	// The catalog shape is either a bare array or an object wrapping one.
-	var arr []Model
-	if err := json.Unmarshal(body, &arr); err == nil && len(arr) > 0 {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '[' {
+		var arr []Model
+		if err := json.Unmarshal(trimmed, &arr); err != nil {
+			return nil, fmt.Errorf("parse models: %w", err)
+		}
 		return arr, nil
 	}
 	var wrap struct {
@@ -538,7 +541,7 @@ func (c *Client) listRoutingAds(ctx context.Context, jwt, orgID string) ([]FreeM
 	for _, cred := range wrap.Credentials {
 		for _, tick := range cred.Ticks {
 			for _, m := range tick.Models {
-				if !strings.HasSuffix(m.EntryID, AdsModelSuffix) {
+				if !m.Ticked || !strings.HasSuffix(m.EntryID, AdsModelSuffix) {
 					continue
 				}
 				out = append(out, FreeModel{

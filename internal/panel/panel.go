@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -102,13 +103,16 @@ type Panel struct {
 	// and against account removal, so a binding cannot be resurrected after the
 	// account was deleted.
 	proxyAccountMu sync.Mutex
+	// authLimiter bounds failed bearer-auth attempts per client IP.
+	authLimiter authRateLimiter
 }
 
 // New builds a Panel.
 func New(d Deps) *Panel { return &Panel{d: d, logins: newLoginStore()} }
 
-// Routes registers the panel on mux.
-func (p *Panel) Routes(mux *http.ServeMux) {
+// Routes registers the panel on root.
+func (p *Panel) Routes(root *http.ServeMux) {
+	mux := http.NewServeMux()
 	mux.HandleFunc("GET /panel/{$}", p.index)
 	mux.HandleFunc("GET /panel/app.js", p.appJS)
 	mux.HandleFunc("GET /panel/theme.js", p.themeJS)
@@ -142,6 +146,119 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /panel/api/keys", p.guard(p.saveKeys))
 
 	p.proxyRoutes(mux)
+	root.Handle("/panel/", withSecurityHeaders(mux))
+}
+
+const (
+	authFailLimit      = 10
+	authFailWindow     = time.Minute
+	authFailMaxEntries = 1024
+)
+
+type authFailEntry struct {
+	count   int
+	resetAt time.Time
+}
+
+// authRateLimiter tracks per-IP failed bearer-auth attempts within a fixed
+// window, bounded to authFailMaxEntries to prevent memory exhaustion.
+type authRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]authFailEntry
+	now     func() time.Time
+}
+
+func (l *authRateLimiter) currentTime() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
+}
+
+func (l *authRateLimiter) retryAfter(ip string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[ip]
+	if !ok {
+		return 0
+	}
+	now := l.currentTime()
+	if !now.Before(e.resetAt) {
+		delete(l.entries, ip)
+		return 0
+	}
+	if e.count < authFailLimit {
+		return 0
+	}
+	rem := e.resetAt.Sub(now)
+	secs := int(rem / time.Second)
+	if rem%time.Second != 0 {
+		secs++
+	}
+	return secs
+}
+
+func (l *authRateLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[string]authFailEntry)
+	}
+	now := l.currentTime()
+	if e, ok := l.entries[ip]; ok {
+		if !now.Before(e.resetAt) {
+			l.entries[ip] = authFailEntry{count: 1, resetAt: now.Add(authFailWindow)}
+			return
+		}
+		e.count++
+		l.entries[ip] = e
+		return
+	}
+	if len(l.entries) >= authFailMaxEntries {
+		for k, v := range l.entries {
+			if !now.Before(v.resetAt) {
+				delete(l.entries, k)
+			}
+		}
+		if len(l.entries) >= authFailMaxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range l.entries {
+				if first || v.resetAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.resetAt
+					first = false
+				}
+			}
+			delete(l.entries, oldestKey)
+		}
+	}
+	l.entries[ip] = authFailEntry{count: 1, resetAt: now.Add(authFailWindow)}
+}
+
+func (l *authRateLimiter) reset(ip string) {
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+func clientIP(remoteAddr string) string {
+	addr := strings.TrimSpace(remoteAddr)
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.Trim(addr, "[]")
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // guard enforces the bearer key with a constant-time comparison.
@@ -158,15 +275,29 @@ func (p *Panel) guard(h http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		ip := clientIP(r.RemoteAddr)
+		if retry := p.authLimiter.retryAfter(ip); retry > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error": map[string]string{"code": "too_many_requests", "message": "too many failed authentication attempts"},
+			})
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		got := ""
+		if scheme, cred, ok := strings.Cut(auth, " "); ok && strings.EqualFold(scheme, "Bearer") {
+			got = cred
+		}
 		want := sha256.Sum256([]byte(p.d.APIKey))
 		have := sha256.Sum256([]byte(got))
 		if subtle.ConstantTimeCompare(want[:], have[:]) != 1 {
+			p.authLimiter.recordFailure(ip)
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"error": map[string]string{"code": "invalid_api_key", "message": "invalid api key"},
 			})
 			return
 		}
+		p.authLimiter.reset(ip)
 		h(w, r)
 	}
 }
@@ -183,7 +314,6 @@ func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
 	// The page is served publicly but carries no secrets; the key is typed in.
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'")
@@ -754,7 +884,15 @@ func (p *Panel) removeAccount(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "delete_failed", err.Error())
 		return
 	}
-	p.d.Pool.Remove(uid)
+	if p.d.Pool != nil {
+		p.d.Pool.Remove(uid)
+	}
+	if p.d.Tunnels != nil {
+		p.d.Tunnels.StopOne(uid)
+	}
+	if p.d.Auth != nil {
+		p.d.Auth.Invalidate(uid)
+	}
 	if p.d.ClientCache != nil && acc != nil {
 		p.d.ClientCache.EvictPublicClient(acc.APIKey)
 	}
@@ -1088,16 +1226,9 @@ func (p *Panel) saveKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := p.d.SaveConfig(p.d.Cfg); err != nil {
 		p.d.Cfg.SetAPIKeys(prevKeys)
-		if k, ok := p.d.Keys.(interface {
-			SetAPIKeys([]config.APIKeySpec) error
-		}); ok {
-			_ = k.SetAPIKeys(prevKeys)
-		}
+		_ = p.d.Keys.SetAPIKeys(prevKeys)
 		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(req.Keys)})
 }
-
-// itoa keeps the import list tidy without pulling fmt into hot paths.
-var _ = strconv.Itoa

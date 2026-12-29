@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.23-00ADD8?logo=go&logoColor=white&style=flat-square">
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.26.10-00ADD8?logo=go&logoColor=white&style=flat-square">
   <img alt="API" src="https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic-412991?style=flat-square">
   <img alt="Deploy" src="https://img.shields.io/badge/Deploy-Single_Binary%20%7C%20Docker-2496ED?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-green?style=flat-square">
@@ -53,7 +53,7 @@ Capy 的 `-ads` 免费模型会按出口 IP 做地域判定。出口走哪条由
 
 登录/加号这一步还没有 uid：弹窗里「本次登录出口」决定这次用哪条，登录成功后写成 `fixed` 或 `region` 绑定（失败只记日志，不阻断登录）。
 
-代理池状态存在 `<data_dir>/proxy-pool.json`（与 `config.json` 分开，写入走原子替换 + `.bak`）。测活默认 URL `https://capy.ai/`，每 60 秒一轮、30 秒超时，连续失败 3 次自动禁用、连续成功 2 次恢复；`proxy.exit_lookup`（默认开）在测活成功后经该代理查一次 ip-api 得到出口国家/省/ISP，用来展示与按地区分组——一个节点每 6 小时最多查一次。测试里不要打开它。
+代理池状态存在 `<data_dir>/proxy-pool.json`（与 `config.json` 分开，写入走原子替换 + `.bak`）。测活默认 URL `https://capy.ai/`，每 60 秒一轮、30 秒超时，连续失败 3 次自动禁用、连续成功 2 次恢复；`proxy.exit_lookup`（默认开）在测活成功后经该代理通过 HTTPS 接口查一次出口国家/省/ISP，用来展示与按地区分组——一个节点每 6 小时最多查一次。测试里不要打开它。
 
 面板与 `/v1/*` 共用同一个 `api_key` 鉴权（Bearer），未配置 `api_key` 时 fail-closed 返回 503。
 
@@ -62,7 +62,7 @@ Capy 的 `-ads` 免费模型会按出口 IP 做地域判定。出口走哪条由
 ```bash
 cp config.example.json config.json   # 改成自己的 api_key
 mkdir -p auths data
-docker compose up -d --build
+docker compose up -d                 # 默认拉取预编译镜像；如需本地构建，在 docker-compose.yml 注释 image 并启用 build 后执行 docker compose up -d --build
 ```
 
 镜像默认以 uid 10001 运行，挂载目录属主不对时按 `docker-compose.yml` 里的注释处理（`PUID/PGID` 或 `chown`）。
@@ -114,6 +114,18 @@ PUT  /panel/api/accounts/{uid}/proxy 账号出口绑定（mode: random|direct|fi
 - 新增 `Dockerfile`、`docker-compose.yml`、`.dockerignore`、`AGENTS.md`、发版工作流 `binaries.yml`。
 - 后端接口、转发逻辑、协议层与上游一致；`go.mod` 模块路径改为 `github.com/misakano7545/capy2api-panel`。
 - 面板样式与令牌来自 [workbuddy2api-panel](https://github.com/misakano7545/workbuddy2api-panel)（含少量本仓不使用的规则，未逐条裁剪）。
+
+## 安全与能力增强
+
+本网关包含以下安全加固与协议能力：
+
+- **免费模型守卫 fail-closed**：免费模型发现失败或返回空列表时直接拒绝请求，不再默认放行；路由接口中未勾选的条目会被过滤，不计入免费列表。
+- **内置设备隧道默认启用并加固**：默认开启内置设备隧道且 `allow_bash: false`；工作区路径解析防符号链接逃逸；bash 输出限制在 1 MiB 以内；重连流程消除数据竞争；上报真实的运行时 `OS/Arch`。
+- **OpenAI `/v1/responses` 思考输出**：流式与非流式响应均支持透出模型的 reasoning 输出。
+- **工具调用参数严格 Schema 校验**：基于 `github.com/google/jsonschema-go/jsonschema`（支持 Draft 2020-12 / Draft-07 及 OpenAPI 3.0 `nullable: true` 兼容）严格校验 `tool_calls` 参数，校验失败时携带错误反馈自动触发纠正重试。
+- **HTTPS 代理出口地理查询**：代理出口国家/地区查询改用 HTTPS 接口，替代明文 HTTP 的 `ip-api.com`。
+- **会话淘汰自动清理上游 jam/thread**：粘性会话过期或被淘汰时，尽力自动清理对应的上游 jam/thread，减少残留会话堆积。
+- **网络与面板访问加固**：宿主机默认仅监听回环地址 `127.0.0.1:8791`（Docker 镜像内通过 `CAPY2API_LISTEN=:8791` 放开容器监听，Compose 默认映射 `127.0.0.1:8791:8791`）；面板鉴权增加速率限制与安全响应头；远程媒体拉取同时兼容代理出口与 SSRF 防护。
 
 ## 能做什么
 
