@@ -98,3 +98,16 @@ func TestRealtimeTerminalOnlyAndSubscribeWaitConfig(t *testing.T) {
 		t.Fatalf("off subscribe_wait = %s", c.Realtime.SubscribeWait.Std())
 	}
 }
+
+func TestSecurityAndUsabilityDefaults(t *testing.T) {
+	c := Defaults()
+	if c.Listen != "127.0.0.1:8791" {
+		t.Fatalf("default listen = %q, want %q", c.Listen, "127.0.0.1:8791")
+	}
+	if !c.DeviceTunnel.Enabled {
+		t.Fatal("default device_tunnel.enabled = false, want true")
+	}
+	if c.DeviceTunnel.AllowBash {
+		t.Fatal("default device_tunnel.allow_bash = true, want false")
+	}
+}

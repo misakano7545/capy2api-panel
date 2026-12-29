@@ -63,6 +63,10 @@ func resolveIn(base, p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	resolvedRoot, err := resolveExistingAncestor(root, 0)
+	if err != nil {
+		return "", err
+	}
 	target := p
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(root, target)
@@ -71,14 +75,92 @@ func resolveIn(base, p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// EvalSymlinks so a symlink inside the tree cannot point outside it.
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		target = resolved
+	// Resolve symlinks on target (or its nearest existing ancestor when target
+	// does not yet exist) so a parent symlink cannot escape the workspace.
+	resolvedTarget, err := resolveExistingAncestor(target, 0)
+	if err != nil {
+		return "", err
 	}
-	if target != root && !strings.HasPrefix(target, root+string(os.PathSeparator)) {
+	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil || !filepath.IsLocal(rel) {
 		return "", fmt.Errorf("path outside workspace: %s", p)
 	}
-	return target, nil
+	return resolvedTarget, nil
+}
+
+// resolveExistingAncestor resolves symlinks even when the final path does not exist.
+func resolveExistingAncestor(path string, depth int) (string, error) {
+	if depth > 40 {
+		return "", fmt.Errorf("too many symlink levels: %s", path)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil || !errors.Is(err, os.ErrNotExist) {
+		return resolved, err
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return "", err
+	}
+	parent, err = resolveExistingAncestor(parent, depth)
+	if err != nil {
+		return "", err
+	}
+	name := filepath.Join(parent, filepath.Base(path))
+	fi, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return name, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		return name, nil
+	}
+	target, err := os.Readlink(name)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(parent, target)
+	}
+	return resolveExistingAncestor(target, depth+1)
+}
+
+// workspaceName accepts the protocol's absolute or relative path and returns
+// a local name. The os.Root operation itself enforces symlink containment.
+func workspaceName(base, p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	if filepath.IsAbs(p) {
+		abs, err := filepath.Abs(base)
+		if err != nil {
+			return "", err
+		}
+		p, err = filepath.Rel(abs, p)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !filepath.IsLocal(p) {
+		return "", fmt.Errorf("path outside workspace: %s", p)
+	}
+	return filepath.Clean(p), nil
+}
+
+// Writes can create a new account's configured workspace, never a root
+// chosen by the RPC. Absolute response paths remain as before.
+func openWorkspace(base string, create bool) (*os.Root, error) {
+	abs, err := filepath.Abs(base)
+	if err != nil {
+		return nil, err
+	}
+	if create {
+		if err := os.MkdirAll(abs, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return os.OpenRoot(abs)
 }
 
 func str(params map[string]any, key string) string {
@@ -149,15 +231,22 @@ func (r *Runtime) worktreeEnsure(params map[string]any) map[string]any {
 	if root == "" {
 		return ok(map[string]any{"root": "", "created": false, "checkouts": []any{}})
 	}
-	resolved, err := resolveIn(r.opts.WorktreeBase, root)
+	name, err := workspaceName(r.opts.WorktreeBase, root)
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
-	created := false
-	if _, statErr := os.Stat(resolved); os.IsNotExist(statErr) {
-		created = true
+	ws, err := openWorkspace(r.opts.WorktreeBase, true)
+	if err != nil {
+		return fileFailure(err)
 	}
-	if err := os.MkdirAll(resolved, 0o755); err != nil {
+	defer ws.Close()
+	resolved := filepath.Join(ws.Name(), name)
+	_, statErr := ws.Stat(name)
+	created := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return fileFailure(statErr)
+	}
+	if err := ws.MkdirAll(name, 0o755); err != nil {
 		return fileFailure(err)
 	}
 	r.mu.Lock()
@@ -184,6 +273,13 @@ func (r *Runtime) worktreeList(params map[string]any) map[string]any {
 	// Include requested roots that exist on disk even if this process did not
 	// create them (for example after a restart), mirroring what the desktop
 	// reports from its workspace store.
+	ws, err := openWorkspace(r.opts.WorktreeBase, false)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fileFailure(err)
+	}
+	if ws != nil {
+		defer ws.Close()
+	}
 	candidates := map[string]worktreeRecord{}
 	for root, rec := range known {
 		if rootsFiltered && !roots[root] {
@@ -191,16 +287,17 @@ func (r *Runtime) worktreeList(params map[string]any) map[string]any {
 		}
 		candidates[root] = rec
 	}
-	if rootsFiltered {
+	if rootsFiltered && ws != nil {
 		for root := range roots {
 			if _, ok := candidates[root]; ok {
 				continue
 			}
-			resolved, err := resolveIn(r.opts.WorktreeBase, root)
+			name, err := workspaceName(ws.Name(), root)
 			if err != nil {
 				continue
 			}
-			if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			if info, statErr := ws.Stat(name); statErr == nil && info.IsDir() {
+				resolved := filepath.Join(ws.Name(), name)
 				candidates[resolved] = worktreeRecord{root: resolved}
 			}
 		}
@@ -215,11 +312,17 @@ func (r *Runtime) worktreeList(params map[string]any) map[string]any {
 	for _, root := range paths {
 		rec := candidates[root]
 		state := "missing"
-		if info, err := os.Stat(root); err == nil && info.IsDir() {
-			if activeRoots[root] {
-				state = "active"
-			} else {
-				state = "unused"
+		if ws != nil {
+			name, err := workspaceName(ws.Name(), root)
+			if err != nil {
+				return fileFailure(err)
+			}
+			if info, err := ws.Stat(name); err == nil && info.IsDir() {
+				if activeRoots[root] {
+					state = "active"
+				} else {
+					state = "unused"
+				}
 			}
 		}
 		entry := map[string]any{
@@ -277,8 +380,8 @@ func (r *Runtime) volumeProbe(params map[string]any) map[string]any {
 		mp := str(mm, "mountPath")
 		exists := false
 		if mp != "" {
-			if _, err := resolveIn(r.opts.WorktreeBase, mp); err == nil {
-				if _, statErr := os.Stat(mp); statErr == nil {
+			if resolved, err := resolveIn(r.opts.WorktreeBase, mp); err == nil {
+				if _, statErr := os.Stat(resolved); statErr == nil {
 					exists = true
 				}
 			}
@@ -322,7 +425,11 @@ func (r *Runtime) bashHandler(ctx context.Context, params map[string]any, base s
 		shell = "sh"
 	}
 	cmd := exec.CommandContext(runCtx, shell, "-lc", command)
-	cmd.Dir = base
+	dir, err := resolveIn(base, ".")
+	if err != nil {
+		return fileFailure(err)
+	}
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"PS1=", "NO_COLOR=1", "TERM=dumb",
 		"LANG=C.UTF-8", "LC_ALL=C.UTF-8",
@@ -330,10 +437,11 @@ func (r *Runtime) bashHandler(ctx context.Context, params map[string]any, base s
 	)
 
 	started := time.Now()
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
+	stdout := &limitedBuffer{}
+	stderr := &limitedBuffer{}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err = cmd.Run()
 	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
 
 	exitCode := 0
@@ -351,13 +459,10 @@ func (r *Runtime) bashHandler(ctx context.Context, params map[string]any, base s
 		exitCode = -1
 	}
 
-	// Cap output so one runaway command cannot balloon a frame past the
-	// websocket read limit on the other side.
-	const maxChars = 1 << 20
 	res := map[string]any{
 		"kind":       "bash",
-		"stdout":     truncate(stdout.String(), maxChars),
-		"stderr":     truncate(stderr.String(), maxChars),
+		"stdout":     stdout.String(),
+		"stderr":     stderr.String(),
 		"exitCode":   exitCode,
 		"durationMs": time.Since(started).Milliseconds(),
 		"timedOut":   timedOut,
@@ -369,19 +474,52 @@ func (r *Runtime) bashHandler(ctx context.Context, params map[string]any, base s
 	return ok(res)
 }
 
-func truncate(s string, max int) string {
-	if len(s) <= max {
-		return s
+// maxBashOutputBytes caps captured stdout/stderr per command so a runaway
+// command cannot balloon memory or exceed the websocket read limit.
+const maxBashOutputBytes = 1 << 20
+
+// limitedBuffer buffers up to limit bytes and discards excess writes while
+// still returning len(p), nil so the child process does not receive EPIPE.
+type limitedBuffer struct {
+	buf       strings.Builder
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	rem := maxBashOutputBytes - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
 	}
-	return s[:max] + "\n… (output truncated)"
+	if len(p) > rem {
+		b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	if b.truncated {
+		return b.buf.String() + "\n… (output truncated)"
+	}
+	return b.buf.String()
 }
 
 func (r *Runtime) readHandler(params map[string]any, base string) map[string]any {
-	file, err := resolveIn(base, str(params, "path"))
+	file, err := workspaceName(base, str(params, "path"))
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
-	b, err := os.ReadFile(file)
+	root, err := openWorkspace(base, false)
+	if err != nil {
+		return fileFailure(err)
+	}
+	defer root.Close()
+	b, err := root.ReadFile(file)
 	if err != nil {
 		return fileFailure(err)
 	}
@@ -398,14 +536,15 @@ func (r *Runtime) readHandler(params map[string]any, base string) map[string]any
 	if limit > 10000 {
 		limit = 10000
 	}
-	end := offset - 1 + limit
-	if end > len(lines) {
+	start := offset - 1
+	if start > len(lines) {
+		start = len(lines)
+	}
+	end := start + limit
+	if end > len(lines) || end < start {
 		end = len(lines)
 	}
-	if offset-1 > len(lines) {
-		offset = len(lines)
-	}
-	content := strings.Join(lines[offset-1:end], "\n")
+	content := strings.Join(lines[start:end], "\n")
 	return ok(map[string]any{
 		"kind": "read", "content": content, "offset": offset,
 		"totalLines": len(lines), "isError": false,
@@ -413,42 +552,58 @@ func (r *Runtime) readHandler(params map[string]any, base string) map[string]any
 }
 
 func (r *Runtime) writeHandler(params map[string]any, base string) map[string]any {
-	file, err := resolveIn(base, str(params, "path"))
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	file, err := workspaceName(base, str(params, "path"))
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
+	root, err := openWorkspace(base, true)
+	if err != nil {
+		return fileFailure(err)
+	}
+	defer root.Close()
 	content := str(params, "content")
 	additional := int64(len(content))
-	if info, serr := os.Stat(file); serr == nil {
+	if info, serr := root.Stat(file); serr == nil {
 		additional -= info.Size()
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return fileFailure(serr)
 	}
 	if additional > 0 {
 		if err := r.checkQuota(additional); err != nil {
 			return fail("MachineServer.QuotaExceeded", err.Error())
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return fileFailure(err)
 	}
-	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+	if err := root.WriteFile(file, []byte(content), 0o644); err != nil {
 		return fileFailure(err)
 	}
 	return ok(map[string]any{
-		"kind": "write", "path": file, "bytes": len(content), "isError": false,
+		"kind": "write", "path": filepath.Join(root.Name(), file), "bytes": len(content), "isError": false,
 	})
 }
 
 func (r *Runtime) editHandler(params map[string]any, base string) map[string]any {
-	file, err := resolveIn(base, str(params, "path"))
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	file, err := workspaceName(base, str(params, "path"))
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
+	root, err := openWorkspace(base, false)
+	if err != nil {
+		return fileFailure(err)
+	}
+	defer root.Close()
 	oldStr := str(params, "oldString")
 	newStr := str(params, "newString")
 	if oldStr == "" || oldStr == newStr {
 		return fail("MachineServer.FileError", "oldString must be non-empty and differ from newString")
 	}
-	b, err := os.ReadFile(file)
+	b, err := root.ReadFile(file)
 	if err != nil {
 		return fileFailure(err)
 	}
@@ -473,18 +628,26 @@ func (r *Runtime) editHandler(params map[string]any, base string) map[string]any
 			return fail("MachineServer.QuotaExceeded", err.Error())
 		}
 	}
-	if err := os.WriteFile(file, []byte(updated), 0o644); err != nil {
+	if err := root.WriteFile(file, []byte(updated), 0o644); err != nil {
 		return fileFailure(err)
 	}
-	return ok(map[string]any{"kind": "edit", "path": file, "occurrences": count, "isError": false})
+	return ok(map[string]any{"kind": "edit", "path": filepath.Join(root.Name(), file), "occurrences": count, "isError": false})
 }
 
 func (r *Runtime) fileReadHandler(params map[string]any, base string) map[string]any {
-	file, err := resolveIn(base, str(params, "path"))
+	file, err := workspaceName(base, str(params, "path"))
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
-	b, err := os.ReadFile(file)
+	root, err := openWorkspace(base, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ok(map[string]any{"kind": "missing", "isError": false})
+		}
+		return fileFailure(err)
+	}
+	defer root.Close()
+	b, err := root.ReadFile(file)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ok(map[string]any{"kind": "missing", "isError": false})
@@ -494,7 +657,7 @@ func (r *Runtime) fileReadHandler(params map[string]any, base string) map[string
 	text := string(b)
 	sum := sha256.Sum256(b)
 	return ok(map[string]any{
-		"kind": "read", "path": file,
+		"kind": "read", "path": filepath.Join(root.Name(), file),
 		"content": map[string]string{"text": text},
 		"sha":     hex.EncodeToString(sum[:]),
 		"isError": false,
@@ -502,17 +665,26 @@ func (r *Runtime) fileReadHandler(params map[string]any, base string) map[string
 }
 
 func (r *Runtime) fileWriteHandler(params map[string]any, base string) map[string]any {
-	file, err := resolveIn(base, str(params, "path"))
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	file, err := workspaceName(base, str(params, "path"))
 	if err != nil {
 		return fail("MachineServer.Refused", err.Error())
 	}
+	root, err := openWorkspace(base, true)
+	if err != nil {
+		return fileFailure(err)
+	}
+	defer root.Close()
 	content := str(params, "content")
 	var currentSha string
 	var existingSize int64
-	if b, readErr := os.ReadFile(file); readErr == nil {
+	if b, readErr := root.ReadFile(file); readErr == nil {
 		sum := sha256.Sum256(b)
 		currentSha = hex.EncodeToString(sum[:])
 		existingSize = int64(len(b))
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return fileFailure(readErr)
 	}
 	if baseSha := str(params, "baseSha"); baseSha != "" && baseSha != currentSha {
 		return ok(map[string]any{"kind": "conflict", "currentSha": currentSha, "isError": false})
@@ -523,10 +695,10 @@ func (r *Runtime) fileWriteHandler(params map[string]any, base string) map[strin
 			return fail("MachineServer.QuotaExceeded", err.Error())
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return fileFailure(err)
 	}
-	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+	if err := root.WriteFile(file, []byte(content), 0o644); err != nil {
 		return fileFailure(err)
 	}
 	sum := sha256.Sum256([]byte(content))

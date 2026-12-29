@@ -1,8 +1,13 @@
 package upstream
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/misakano7545/capy2api-panel/internal/config"
 )
 
 // Real catalogue shapes captured 2026-12-01. The distinction that matters:
@@ -92,6 +97,73 @@ func TestFreeModelUnion(t *testing.T) {
 	for _, id := range got {
 		if !want[id] {
 			t.Fatalf("unexpected free model %q in %v", id, got)
+		}
+	}
+}
+
+func TestListRoutingAdsFiltersUnticked(t *testing.T) {
+	const routingResp = `{
+		"credentials": [
+			{
+				"provider": "capy",
+				"ticks": [
+					{
+						"lab": "deepseek",
+						"models": [
+							{"entryId": "deepseek/deepseek-v4.1-flash-ads", "name": "DeepSeek V4.1 Flash", "ticked": true},
+							{"entryId": "deepseek/deepseek-disabled-ads", "name": "DeepSeek Disabled", "ticked": false},
+							{"entryId": "deepseek/deepseek-v4.1", "name": "DeepSeek V4.1 Paid", "ticked": true}
+						]
+					},
+					{
+						"lab": "zai",
+						"models": [
+							{"entryId": "zai/glm-5.3-flash-ads", "name": "GLM 5.3 Flash", "ticked": true},
+							{"entryId": "zai/glm-unticked-ads", "name": "GLM Unticked", "ticked": false}
+						]
+					}
+				]
+			}
+		]
+	}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/app/orgs/org_1/models/routing" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(routingResp))
+	}))
+	defer srv.Close()
+
+	cfg := config.Defaults()
+	cfg.API.Base = srv.URL
+	cfg.API.Prefix = "/app"
+	c := NewClient(cfg)
+
+	got, err := c.listRoutingAds(context.Background(), "test-jwt", "org_1")
+	if err != nil {
+		t.Fatalf("listRoutingAds error: %v", err)
+	}
+
+	want := map[string]string{
+		"deepseek/deepseek-v4.1-flash-ads": "deepseek",
+		"zai/glm-5.3-flash-ads":            "zai",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("listRoutingAds = %+v (len %d), want %d ticked -ads entries", got, len(got), len(want))
+	}
+	for _, m := range got {
+		lab, ok := want[m.ID]
+		if !ok {
+			t.Fatalf("unexpected model in routing ads: %+v", m)
+		}
+		if !m.Ads {
+			t.Errorf("%s: Ads = false, want true", m.ID)
+		}
+		if m.Provider != lab {
+			t.Errorf("%s: Provider = %q, want %q", m.ID, m.Provider, lab)
 		}
 	}
 }

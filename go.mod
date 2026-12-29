@@ -8,7 +8,10 @@ require (
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 )
 
-require github.com/coder/websocket v1.8.12
+require (
+	github.com/coder/websocket v1.8.12
+	github.com/google/jsonschema-go v0.4.4
+)
 
 require (
 	github.com/google/btree v1.1.2 // indirect

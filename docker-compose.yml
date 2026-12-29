@@ -21,7 +21,8 @@ services:
       - CAPY2API_LISTEN=0.0.0.0:8791
       - CAPY2API_API_KEY=${CAPY2API_API_KEY:-}
     ports:
-      - "8791:8791"
+      # 默认仅绑定宿主机回环地址；如需局域网或公网访问，改为 "8791:8791"
+      - "127.0.0.1:8791:8791"
     volumes:
       - ./auths:/app/auths
       - ./data:/app/data

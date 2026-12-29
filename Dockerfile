@@ -27,6 +27,7 @@ COPY --from=build /out/capy2api-verify /app/capy2api-verify
 # config.json 时网关 fail-closed（/v1 401、面板 503），不会裸奔。
 COPY config.example.json /app/config.json
 USER app
+ENV CAPY2API_LISTEN=:8791
 EXPOSE 8791
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD wget -qO- http://127.0.0.1:8791/healthz >/dev/null || exit 1

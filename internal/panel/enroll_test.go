@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/misakano7545/capy2api-panel/internal/capyauth"
 	"github.com/misakano7545/capy2api-panel/internal/config"
+	"github.com/misakano7545/capy2api-panel/internal/devicetunnel"
 	"github.com/misakano7545/capy2api-panel/internal/pool"
 	"github.com/misakano7545/capy2api-panel/internal/store"
 	"github.com/misakano7545/capy2api-panel/internal/upstream"
@@ -22,6 +24,16 @@ func TestEnrollDeviceWithJWTUpdatesAccount(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/app/devices/code":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode /app/devices/code body: %v", err)
+			}
+			if body["os"] != runtime.GOOS {
+				t.Errorf("devices/code os = %q, want %q", body["os"], runtime.GOOS)
+			}
+			if wantArch := devicetunnel.DeviceArch(runtime.GOARCH); body["arch"] != wantArch {
+				t.Errorf("devices/code arch = %q, want %q", body["arch"], wantArch)
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"userCode": "ABCD-EFGH", "deviceCode": "dev_code",
 				"verificationUrl": "https://capy.ai/device", "pollIntervalSeconds": 1,
@@ -140,5 +152,23 @@ func TestAutoEnrollOnLoginPersistsAndSyncsPool(t *testing.T) {
 	}
 	if entry := pl.Get("u2"); entry == nil || entry.Acc.DeviceID != "device_auto" {
 		t.Fatalf("pool entry after auto-enroll = %+v", entry)
+	}
+}
+
+func TestEnrollDeviceArchMapping(t *testing.T) {
+	cases := []struct {
+		goarch string
+		want   string
+	}{
+		{goarch: "amd64", want: "x86_64"},
+		{goarch: "arm64", want: "arm64"},
+		{goarch: "386", want: "x86"},
+		{goarch: "riscv64", want: "riscv64"},
+		{goarch: "arm", want: "arm"},
+	}
+	for _, tc := range cases {
+		if got := devicetunnel.DeviceArch(tc.goarch); got != tc.want {
+			t.Errorf("devicetunnel.DeviceArch(%q) = %q, want %q", tc.goarch, got, tc.want)
+		}
 	}
 }

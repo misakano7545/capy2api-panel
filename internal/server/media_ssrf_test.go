@@ -1,12 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -72,5 +76,113 @@ func TestValidateRemoteImage(t *testing.T) {
 	}
 	if _, err := validateRemoteImage("image/png", []byte("hello world")); err == nil || !strings.Contains(err.Error(), "not a supported image") {
 		t.Fatalf("non-image error = %v", err)
+	}
+}
+
+func setupMediaProxyTest(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	proxySrv := httptest.NewServer(handler)
+	t.Cleanup(proxySrv.Close)
+
+	proxyURL, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatalf("parse proxy URL: %v", err)
+	}
+
+	origClient := mediaHTTP
+	origLookup := lookupMediaIPAddr
+	t.Cleanup(func() {
+		mediaHTTP = origClient
+		lookupMediaIPAddr = origLookup
+	})
+
+	lookupMediaIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "public.example":
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		case "internal.example":
+			return []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected lookup for %q", host)
+		}
+	}
+	mediaHTTP = newMediaHTTPClientWithProxy(http.ProxyURL(proxyURL))
+}
+
+func TestFetchMediaURLThroughLocalProxyAllowsPublicTarget(t *testing.T) {
+	var hits atomic.Int32
+	setupMediaProxyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Host != "public.example" || r.URL.Path != "/image.png" {
+			t.Errorf("unexpected proxied request: host=%q url=%q", r.Host, r.URL.String())
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(tinyPNG)
+	})
+
+	data, ct, err := fetchMediaURL(context.Background(), "http://public.example/image.png")
+	if err != nil {
+		t.Fatalf("fetchMediaURL through proxy failed: %v", err)
+	}
+	if ct != "image/png" || !bytes.Equal(data, tinyPNG) {
+		t.Fatalf("got ct=%q len=%d, want image/png len=%d", ct, len(data), len(tinyPNG))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("proxy hits = %d, want 1", hits.Load())
+	}
+}
+
+func TestFetchMediaURLThroughLocalProxyBlocksPrivateTarget(t *testing.T) {
+	var hits atomic.Int32
+	setupMediaProxyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(tinyPNG)
+	})
+
+	targets := []string{
+		"http://127.0.0.1:8080/secret.png",
+		"http://10.0.0.1/secret.png",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://internal.example/secret.png",
+	}
+	for _, target := range targets {
+		if _, _, err := fetchMediaURL(context.Background(), target); err == nil {
+			t.Errorf("fetchMediaURL(%q) succeeded through proxy, want SSRF error", target)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("proxy was contacted %d times for blocked targets, want 0", hits.Load())
+	}
+}
+
+func TestFetchMediaURLThroughLocalProxyBlocksPrivateRedirect(t *testing.T) {
+	var hits atomic.Int32
+	setupMediaProxyTest(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/redirect-loopback":
+			http.Redirect(w, r, "http://127.0.0.1:8080/secret.png", http.StatusFound)
+		case "/redirect-private-host":
+			http.Redirect(w, r, "http://internal.example/secret.png", http.StatusFound)
+		default:
+			t.Errorf("proxy should not receive redirected private target: host=%q url=%q", r.Host, r.URL.String())
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(tinyPNG)
+		}
+	})
+
+	for _, startURL := range []string{
+		"http://public.example/redirect-loopback",
+		"http://public.example/redirect-private-host",
+	} {
+		if _, _, err := fetchMediaURL(context.Background(), startURL); err == nil {
+			t.Errorf("fetchMediaURL(%q) followed redirect to private target, want SSRF error", startURL)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("proxy hits = %d, want 2 (initial hops only)", hits.Load())
 	}
 }

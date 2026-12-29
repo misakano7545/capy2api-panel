@@ -1,6 +1,7 @@
 package proxypool
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,9 +10,15 @@ import (
 	"time"
 )
 
-// TestClassifyExit 钉住「空值 = 不知道」这条约定：hosting 缺失、status 失败、回包不是
-// JSON 都必须回空字段，绝不能退回「大概率住宅」之类的猜测——这份画像会被人用来判断
-// 「是不是同一个机房一起出事」，猜错比空着更坏。
+func TestIntelURLUsesHTTPS(t *testing.T) {
+	if !strings.HasPrefix(intelURL, "https://") {
+		t.Fatalf("default intelURL must use HTTPS, got %q", intelURL)
+	}
+}
+
+// TestClassifyExit 钉住「空值 = 不知道」这条约定：非机房、success=false、回包不是
+// JSON 都绝不能猜成「住宅」——这份画像会被人用来判断「是不是同一个机房一起出事」，
+// 猜错比空着更坏。
 func TestClassifyExit(t *testing.T) {
 	now := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -20,23 +27,43 @@ func TestClassifyExit(t *testing.T) {
 		want ExitInfo
 	}{
 		{
-			name: "机房",
-			raw:  `{"status":"success","query":"203.0.113.7","country":"美国","countryCode":"us","isp":"Example Hosting","as":"AS64500 Example Hosting LLC","hosting":true}`,
-			want: ExitInfo{IP: "203.0.113.7", Country: "美国", CountryCode: "US", Kind: "datacenter", ISP: "Example Hosting", ASN: "AS64500 Example Hosting LLC", At: now},
+			name: "机房（云商/托管）",
+			raw:  `{"success":true,"ip":"203.0.113.7","type":"IPv4","country":"United States","country_code":"us","region":"California","city":"Los Angeles","connection":{"asn":64500,"org":"Example Hosting LLC","isp":"Example Hosting","domain":"example.com"}}`,
+			want: ExitInfo{IP: "203.0.113.7", Country: "United States", CountryCode: "US", Region: "California", City: "Los Angeles", Kind: "datacenter", ISP: "Example Hosting", ASN: "AS64500 Example Hosting LLC", At: now},
 		},
 		{
-			name: "住宅（isp 缺失时用 org 兜底）",
-			raw:  `{"status":"success","query":"198.51.100.9","country":"日本","countryCode":"jp","org":"Home Fibre","hosting":false}`,
-			want: ExitInfo{IP: "198.51.100.9", Country: "日本", CountryCode: "JP", Kind: "residential", ISP: "Home Fibre", At: now},
+			name: "普通/住宅运营商（isp 缺失时用 org 兜底，Kind 留空不猜测）",
+			raw:  `{"success":true,"ip":"198.51.100.9","type":"IPv4","country":"Japan","country_code":"jp","region":"Tokyo","city":"Tokyo","connection":{"asn":4713,"org":"NTT Communications","isp":""}}`,
+			want: ExitInfo{IP: "198.51.100.9", Country: "Japan", CountryCode: "JP", Region: "Tokyo", City: "Tokyo", Kind: "", ISP: "NTT Communications", ASN: "AS4713 NTT Communications", At: now},
 		},
 		{
-			name: "hosting 缺失：类型空着，其余照给",
-			raw:  `{"status":"success","query":"192.0.2.1","country":"德国","countryCode":"de","isp":"Some ISP"}`,
-			want: ExitInfo{IP: "192.0.2.1", Country: "德国", CountryCode: "DE", ISP: "Some ISP", At: now},
+			name: "仅有 ASN 号无 org",
+			raw:  `{"success":true,"ip":"192.0.2.1","type":"IPv4","country":"Germany","country_code":"de","region":"Hesse","city":"Frankfurt","connection":{"asn":12345,"isp":"Some Telecom"}}`,
+			want: ExitInfo{IP: "192.0.2.1", Country: "Germany", CountryCode: "DE", Region: "Hesse", City: "Frankfurt", ISP: "Some Telecom", ASN: "AS12345", At: now},
+		},
+		{
+			name: "ASN 为数字字符串",
+			raw:  `{"success":true,"ip":"192.0.2.2","country":"Germany","country_code":"de","region":"Hesse","city":"Frankfurt","connection":{"asn":"64502","org":"Example Net","isp":"Example Net"}}`,
+			want: ExitInfo{IP: "192.0.2.2", Country: "Germany", CountryCode: "DE", Region: "Hesse", City: "Frankfurt", ISP: "Example Net", ASN: "AS64502 Example Net", At: now},
+		},
+		{
+			name: "ASN 带 AS 前缀字符串",
+			raw:  `{"success":true,"ip":"192.0.2.3","country":"Germany","country_code":"de","region":"Hesse","city":"Frankfurt","connection":{"asn":"as64503","org":"Example Net","isp":"Example Net"}}`,
+			want: ExitInfo{IP: "192.0.2.3", Country: "Germany", CountryCode: "DE", Region: "Hesse", City: "Frankfurt", ISP: "Example Net", ASN: "AS64503 Example Net", At: now},
+		},
+		{
+			name: "ASN 为空字符串",
+			raw:  `{"success":true,"ip":"192.0.2.4","country":"Germany","country_code":"de","region":"Hesse","city":"Frankfurt","connection":{"asn":"","org":"Example Net","isp":"Example Net"}}`,
+			want: ExitInfo{IP: "192.0.2.4", Country: "Germany", CountryCode: "DE", Region: "Hesse", City: "Frankfurt", ISP: "Example Net", ASN: "", At: now},
+		},
+		{
+			name: "ASN 为 null",
+			raw:  `{"success":true,"ip":"192.0.2.5","country":"Germany","country_code":"de","region":"Hesse","city":"Frankfurt","connection":{"asn":null,"org":"Example Net","isp":"Example Net"}}`,
+			want: ExitInfo{IP: "192.0.2.5", Country: "Germany", CountryCode: "DE", Region: "Hesse", City: "Frankfurt", ISP: "Example Net", ASN: "", At: now},
 		},
 		{
 			name: "限流/私网等失败回包：全空",
-			raw:  `{"status":"fail","message":"private range"}`,
+			raw:  `{"success":false,"message":"You've hit the monthly limit"}`,
 			want: ExitInfo{},
 		},
 		{
@@ -52,13 +79,74 @@ func TestClassifyExit(t *testing.T) {
 	}
 }
 
+func TestClassifyExitRegionGrouping(t *testing.T) {
+	now := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		cc      string
+		country string
+		region  string
+		wantKey string
+		wantLbl string
+	}{
+		{"hk", "Hong Kong", "Central and Western", "HK", "香港"},
+		{"mo", "Macao", "Macau", "MO", "澳门"},
+		{"tw", "Taiwan", "Taipei City", "TW", "台湾"},
+		{"sg", "Singapore", "Central Singapore", "SG", "新加坡"},
+	}
+	for _, c := range cases {
+		raw := `{"success":true,"ip":"203.0.113.10","country":"` + c.country + `","country_code":"` + c.cc + `","region":"` + c.region + `"}`
+		got := classifyExit([]byte(raw), now)
+		if got.Country != c.wantLbl {
+			t.Errorf("%s: Country=%q want %q", c.cc, got.Country, c.wantLbl)
+		}
+		if got.RegionKey() != c.wantKey {
+			t.Errorf("%s: RegionKey=%q want %q", c.cc, got.RegionKey(), c.wantKey)
+		}
+		if got.RegionLabel() != c.wantLbl {
+			t.Errorf("%s: RegionLabel=%q want %q", c.cc, got.RegionLabel(), c.wantLbl)
+		}
+	}
+}
+
+func TestFetchExitInfoErrors(t *testing.T) {
+	t.Run("http_error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		old := intelURL
+		intelURL = srv.URL + "/"
+		t.Cleanup(func() { intelURL = old })
+
+		got := fetchExitInfo(context.Background(), srv.Client().Transport)
+		if got.IP != "" || got.At.IsZero() {
+			t.Fatalf("expected empty info with timestamp on HTTP 429, got %+v", got)
+		}
+	})
+
+	t.Run("success_false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"success":false,"message":"invalid IP"}`))
+		}))
+		defer srv.Close()
+		old := intelURL
+		intelURL = srv.URL + "/"
+		t.Cleanup(func() { intelURL = old })
+
+		got := fetchExitInfo(context.Background(), srv.Client().Transport)
+		if got.IP != "" || got.At.IsZero() {
+			t.Fatalf("expected empty info with timestamp on success=false, got %+v", got)
+		}
+	})
+}
+
 // 画像必须经被描述的那个代理去查：直连查到的是网关自己的出口，每个节点都会显示同一个地址。
 // 开关关着（缺省）时一个第三方请求都不发。
 func TestProbeLooksUpExitThroughProxy(t *testing.T) {
 	var direct, viaProxy atomic.Int32
 	intel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		direct.Add(1)
-		w.Write([]byte(`{"status":"success","query":"198.51.100.1"}`))
+		w.Write([]byte(`{"success":true,"ip":"198.51.100.1"}`))
 	}))
 	defer intel.Close()
 	old := intelURL
@@ -68,7 +156,7 @@ func TestProbeLooksUpExitThroughProxy(t *testing.T) {
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Host == intelHost {
 			viaProxy.Add(1)
-			w.Write([]byte(`{"status":"success","query":"203.0.113.9","countryCode":"jp","isp":"Example Cloud","hosting":true}`))
+			w.Write([]byte(`{"success":true,"ip":"203.0.113.9","country":"Japan","country_code":"jp","region":"Tokyo","city":"Tokyo","connection":{"asn":64501,"org":"Example Cloud","isp":"Example Cloud"}}`))
 			return
 		}
 		w.WriteHeader(http.StatusNoContent) // 健康检查
@@ -86,7 +174,7 @@ func TestProbeLooksUpExitThroughProxy(t *testing.T) {
 	if viaProxy.Load() != 1 || direct.Load() != 0 {
 		t.Fatalf("via proxy=%d direct=%d", viaProxy.Load(), direct.Load())
 	}
-	if got := m.Snapshot().Proxies[0].Exit; got.IP != "203.0.113.9" || got.Kind != "datacenter" {
+	if got := m.Snapshot().Proxies[0].Exit; got.IP != "203.0.113.9" || got.Kind != "datacenter" || got.ASN != "AS64501 Example Cloud" {
 		t.Fatalf("exit = %+v", got)
 	}
 	probe(t, m, id) // 6 小时内不重查

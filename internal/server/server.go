@@ -61,11 +61,13 @@ type Server struct {
 	invalidToolCalls          atomic.Uint64
 	cacheCollectorDrops       atomic.Uint64
 
-	// Model refresh single-flight state.
-	refreshMu  sync.Mutex
-	refreshing bool
-	refreshCh  chan struct{}
-	refreshErr error
+	// Model refresh single-flight state, separated by adsOnly mode (0=catalog, 1=free).
+	refreshMu sync.Mutex
+	refresh   [2]struct {
+		active bool
+		ch     chan struct{}
+		err    error
+	}
 
 	// Public API clients are cached per org API key so their HTTP transport
 	// (and TLS connections through the proxy) survives across requests.
@@ -77,6 +79,15 @@ type Server struct {
 	cacheMu           sync.Mutex
 	cache             cacheAggregator
 	cacheCollectorSem chan struct{}
+
+	// jamCleanupSem bounds concurrent best-effort upstream jam deletions
+	// triggered when sticky sessions expire or are evicted.
+	jamCleanupSem chan struct{}
+	cleanupCtx    context.Context
+	cancelCleanup context.CancelFunc
+	cleanupMu     sync.Mutex // serializes admission with shutdown
+	cleanupWG     sync.WaitGroup
+	cleanupDone   chan struct{}
 
 	// Persistent realtime hubs, one per account, shared across requests.
 	rtMu   sync.Mutex
@@ -91,7 +102,9 @@ type Server struct {
 
 // New builds a Server.
 func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstream.Client) *Server {
+	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
+		cleanupCtx: ctx, cancelCleanup: cancel, cleanupDone: make(chan struct{}),
 		cfg:               cfg,
 		pool:              p,
 		auth:              auth,
@@ -107,11 +120,13 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 		pwSeen:            map[string]bool{},
 		createdAt:         time.Now(),
 		cacheCollectorSem: make(chan struct{}, maxCacheCollectors),
+		jamCleanupSem:     make(chan struct{}, maxJamCleanups),
 	}
 	if cfg.Pool.SessionPersist && cfg.DataDir != "" {
 		s.sess.SetPersistPath(filepath.Join(cfg.DataDir, "sessions.json"))
 		s.responses.SetPersistPath(filepath.Join(cfg.DataDir, "responses.json"))
 	}
+	s.sess.SetOnEvict(s.scheduleJamCleanup)
 	return s
 }
 

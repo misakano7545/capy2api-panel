@@ -625,9 +625,11 @@ type scored struct {
 	limit    int
 }
 
-// Lease pairs a picked entry with a Release func.
+// Lease pairs a picked entry with a Release func and an immutable account
+// snapshot captured under e.mu so concurrent Sync calls cannot race on Acc.
 type Lease struct {
 	*Entry
+	Acc       *store.Account
 	p         *Pool
 	startedAt time.Time
 
@@ -723,7 +725,6 @@ func (p *Pool) Sync(st *store.Store) error {
 			e.mu.Lock()
 			old := e.Acc
 			e.Acc = a
-			e.pool = p
 			e.maxLimit = p.adaptiveCap()
 			e.requireDevice = p.cfg.DeviceTunnel.Enabled
 			if known, ok := p.device[a.UID]; ok && a.DeviceID != "" {
@@ -822,6 +823,25 @@ func (p *Pool) Get(uid string) *Entry {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.entries[uid]
+}
+
+// Account snapshots a single account so background work does not follow
+// the mutable entry across Sync. OrgIDs belongs to the caller.
+func (p *Pool) Account(uid string) (store.Account, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[uid]
+	if e == nil {
+		return store.Account{}, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.Acc == nil {
+		return store.Account{}, false
+	}
+	a := *e.Acc
+	a.OrgIDs = append([]string(nil), a.OrgIDs...)
+	return a, true
 }
 
 // Accounts returns the loaded account records for background maintenance such
@@ -1068,11 +1088,21 @@ func (p *Pool) AcquireOne(ctx context.Context, uid string) (*Lease, error) {
 	e.usedSeq = p.seq
 	e.lastUsed = now
 	e.requests++
+	accSnap := cloneAccount(e.Acc)
 	e.mu.Unlock()
 
-	lease := &Lease{Entry: e, p: p, startedAt: now}
+	lease := &Lease{Entry: e, Acc: accSnap, p: p, startedAt: now}
 	lease.release = func() { p.release(lease) }
 	return lease, nil
+}
+
+func cloneAccount(a *store.Account) *store.Account {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	cp.OrgIDs = append([]string(nil), a.OrgIDs...)
+	return &cp
 }
 
 // leaseEntryLocked increments entry counters and returns a lease. Caller holds p.mu.
@@ -1083,8 +1113,9 @@ func (p *Pool) leaseEntryLocked(picked *Entry, now time.Time) *Lease {
 	picked.usedSeq = p.seq
 	picked.lastUsed = now
 	picked.requests++
+	accSnap := cloneAccount(picked.Acc)
 	picked.mu.Unlock()
-	lease := &Lease{Entry: picked, p: p, startedAt: now}
+	lease := &Lease{Entry: picked, Acc: accSnap, p: p, startedAt: now}
 	lease.release = func() { p.release(lease) }
 	return lease
 }
@@ -1342,7 +1373,6 @@ func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, w
 	}
 	start := time.Now()
 	deadline := start.Add(wait)
-	timedOut := false
 	waited := false
 	// Count a wait only when the bound account is actually at its concurrency
 	// cap. A ready or unavailable account returns without waiting; those were
@@ -1378,7 +1408,6 @@ func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, w
 		p.mu.Unlock()
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			timedOut = true
 			break
 		}
 		recheck := remaining
@@ -1397,9 +1426,7 @@ func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, w
 		}
 	}
 	p.stickyWaitNanos.Add(time.Since(start).Nanoseconds())
-	if timedOut {
-		p.stickyWaitTimeouts.Add(1)
-	}
+	p.stickyWaitTimeouts.Add(1)
 	lease, err := p.acquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID, affinityUID)
 	if err == nil && lease != nil && lease.Acc != nil && lease.Acc.UID != preferUID {
 		p.stickyWaitFallbacks.Add(1)
@@ -1846,10 +1873,13 @@ func (e *Entry) Revive() {
 
 // SetEnabled toggles pool participation on the underlying account.
 func (e *Entry) SetEnabled(on bool) {
+	e.mu.Lock()
 	if e.Acc == nil {
+		e.mu.Unlock()
 		return
 	}
 	e.Acc.Enabled = on
+	e.mu.Unlock()
 	e.wake()
 }
 

@@ -181,11 +181,11 @@ func TestToolCallValidationErrors(t *testing.T) {
 	}{
 		{"malformed JSON", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":}}`, "not a valid JSON"},
 		{"unknown tool", `{"capy_tool_call":{"name":"nope","arguments":{}}}`, "unknown tool"},
-		{"missing required", `{"capy_tool_call":{"name":"get_weather","arguments":{"days":2}}}`, "missing required argument"},
-		{"wrong type", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":5}}}`, "must be of type string"},
-		{"non integer", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","days":1.5}}}`, "must be of type integer"},
-		{"bad enum", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","unit":"k"}}}`, "allowed values"},
-		{"extra property", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","x":1}}}`, "unexpected argument"},
+		{"missing required", `{"capy_tool_call":{"name":"get_weather","arguments":{"days":2}}}`, `missing properties: ["city"]`},
+		{"wrong type", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":5}}}`, `want "string"`},
+		{"non integer", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","days":1.5}}}`, `want "integer"`},
+		{"bad enum", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","unit":"k"}}}`, `enum:`},
+		{"extra property", `{"capy_tool_call":{"name":"get_weather","arguments":{"city":"北京","x":1}}}`, `unexpected additional properties ["x"]`},
 		{"args not object", `{"capy_tool_call":{"name":"get_weather","arguments":[1]}}`, "must be a JSON object"},
 	}
 	for _, c := range cases {
@@ -393,4 +393,333 @@ func TestToolPolicyDirectiveAndCorrection(t *testing.T) {
 	if !strings.Contains(corr, "MUST call a tool") || strings.Contains(corr, "If no tool is actually needed") {
 		t.Fatalf("required correction prompt = %q", corr)
 	}
+}
+
+func TestValidateToolArgsSchema(t *testing.T) {
+	t.Run("empty and non-object schemas pass through", func(t *testing.T) {
+		for _, schema := range []string{"", "   ", "null", "{}", "[]", `"not-a-schema"`, "{invalid"} {
+			if err := validateToolArgsSchema(json.RawMessage(schema), json.RawMessage(`{"anything":123}`)); err != nil {
+				t.Errorf("schema %q: unexpected error %v", schema, err)
+			}
+		}
+	})
+
+	t.Run("type checks and union types", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"name": {"type": "string"},
+				"limit": {"type": "integer"},
+				"ratio": {"type": "number"},
+				"enabled": {"type": "boolean"},
+				"tags": {"type": "array"},
+				"note": {"type": ["string", "null"]}
+			},
+			"required": ["name"]
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"name":"ok","limit":10,"ratio":1.5,"enabled":true,"tags":["a"],"note":null}`)); err != nil {
+			t.Fatalf("valid args failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"name":"ok","note":"hi"}`)); err != nil {
+			t.Fatalf("valid union string failed: %v", err)
+		}
+		badCases := []struct {
+			name string
+			args string
+			want string
+		}{
+			{"missing required", `{"limit":5}`, `missing properties: ["name"]`},
+			{"string instead of integer", `{"name":"ok","limit":"10"}`, `/properties/limit`},
+			{"float instead of integer", `{"name":"ok","limit":1.5}`, `/properties/limit`},
+			{"string instead of boolean", `{"name":"ok","enabled":"true"}`, `/properties/enabled`},
+			{"object instead of array", `{"name":"ok","tags":{}}`, `/properties/tags`},
+			{"int for nullable string", `{"name":"ok","note":42}`, `/properties/note`},
+		}
+		for _, tc := range badCases {
+			err := validateToolArgsSchema(schema, json.RawMessage(tc.args))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: err = %v, want substring %q", tc.name, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("additionalProperties false and subschema", func(t *testing.T) {
+		strict := json.RawMessage(`{
+			"type": "object",
+			"properties": {"a": {"type": "string"}},
+			"additionalProperties": false
+		}`)
+		if err := validateToolArgsSchema(strict, json.RawMessage(`{"a":"ok"}`)); err != nil {
+			t.Fatalf("valid strict args failed: %v", err)
+		}
+		if err := validateToolArgsSchema(strict, json.RawMessage(`{"a":"ok","extra":1}`)); err == nil || !strings.Contains(err.Error(), "extra") {
+			t.Fatalf("expected extra property error, got %v", err)
+		}
+
+		sub := json.RawMessage(`{
+			"type": "object",
+			"properties": {"a": {"type": "string"}},
+			"additionalProperties": {"type": "integer"}
+		}`)
+		if err := validateToolArgsSchema(sub, json.RawMessage(`{"a":"ok","count":3}`)); err != nil {
+			t.Fatalf("valid additionalProperties subschema failed: %v", err)
+		}
+		if err := validateToolArgsSchema(sub, json.RawMessage(`{"a":"ok","count":"bad"}`)); err == nil || !strings.Contains(err.Error(), "integer") {
+			t.Fatalf("expected additionalProperties integer type error, got %v", err)
+		}
+	})
+
+	t.Run("enum and const", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"mode": {"enum": ["fast", "accurate", 2]},
+				"version": {"const": 1}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"mode":"fast","version":1}`)); err != nil {
+			t.Fatalf("valid enum/const failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"mode":2,"version":1}`)); err != nil {
+			t.Fatalf("valid numeric enum failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"mode":"slow"}`)); err == nil || !strings.Contains(err.Error(), "/properties/mode") {
+			t.Fatalf("expected mode enum error, got %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"version":2}`)); err == nil || !strings.Contains(err.Error(), "/properties/version") {
+			t.Fatalf("expected version const error, got %v", err)
+		}
+	})
+
+	t.Run("numeric and string and array bounds", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"score": {"type": "number", "minimum": 0, "maximum": 100},
+				"temp": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10},
+				"code": {"type": "string", "minLength": 2, "maxLength": 4},
+				"ids": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "integer", "minimum": 1}}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"score":0,"temp":5,"code":"中文","ids":[1,2]}`)); err != nil {
+			t.Fatalf("valid bounds failed: %v", err)
+		}
+		badCases := []struct {
+			name string
+			args string
+			want string
+		}{
+			{"below minimum", `{"score":-1}`, "/properties/score"},
+			{"above maximum", `{"score":101}`, "/properties/score"},
+			{"at exclusiveMinimum", `{"temp":0}`, "/properties/temp"},
+			{"at exclusiveMaximum", `{"temp":10}`, "/properties/temp"},
+			{"too short string", `{"code":"a"}`, "/properties/code"},
+			{"too long string", `{"code":"abcde"}`, "/properties/code"},
+			{"too few items", `{"ids":[]}`, "/properties/ids"},
+			{"too many items", `{"ids":[1,2,3]}`, "/properties/ids"},
+			{"bad item value", `{"ids":[1,0]}`, "/properties/ids/items"},
+			{"bad item type", `{"ids":["x"]}`, "/properties/ids/items"},
+		}
+		for _, tc := range badCases {
+			err := validateToolArgsSchema(schema, json.RawMessage(tc.args))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: err = %v, want substring %q", tc.name, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("nested objects and local $ref", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"$defs": {
+				"filter": {
+					"type": "object",
+					"properties": {
+						"field": {"type": "string"},
+						"child": {"$ref": "#/$defs/filter"}
+					},
+					"required": ["field"],
+					"additionalProperties": false
+				}
+			},
+			"properties": {
+				"filters": {"type": "array", "items": {"$ref": "#/$defs/filter"}}
+			},
+			"required": ["filters"]
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"filters":[{"field":"status","child":{"field":"owner"}}]}`)); err != nil {
+			t.Fatalf("valid nested/$ref args failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"filters":[{"field":"status","child":{}}]}`)); err == nil || !strings.Contains(err.Error(), "field") {
+			t.Fatalf("expected nested missing required error, got %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"filters":[{"field":"status","bad":1}]}`)); err == nil || !strings.Contains(err.Error(), "bad") {
+			t.Fatalf("expected nested additionalProperties error, got %v", err)
+		}
+
+		// Draft-07 definitions $ref and self-cycle termination
+		draft07 := json.RawMessage(`{
+			"type": "object",
+			"definitions": {
+				"cycle": {"$ref": "#/definitions/cycle"}
+			},
+			"properties": {
+				"loop": {"$ref": "#/definitions/cycle"}
+			}
+		}`)
+		if err := validateToolArgsSchema(draft07, json.RawMessage(`{"loop":"ok"}`)); err == nil {
+			t.Fatalf("expected same-instance $ref cycle to fail cleanly, got nil")
+		}
+	})
+
+	t.Run("anyOf and oneOf", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"target": {
+					"anyOf": [
+						{"type": "string", "minLength": 1},
+						{"type": "integer", "minimum": 1}
+					]
+				},
+				"selector": {
+					"oneOf": [
+						{"type": "object", "required": ["id"], "properties": {"id": {"type": "integer"}}},
+						{"type": "object", "required": ["slug"], "properties": {"slug": {"type": "string"}}}
+					]
+				}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"target":"abc","selector":{"id":1}}`)); err != nil {
+			t.Fatalf("valid anyOf/oneOf failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"target":5,"selector":{"slug":"home"}}`)); err != nil {
+			t.Fatalf("valid second branch failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"target":0}`)); err == nil || !strings.Contains(err.Error(), "/properties/target") {
+			t.Fatalf("expected target anyOf error, got %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"selector":{}}`)); err == nil || !strings.Contains(err.Error(), "/properties/selector") {
+			t.Fatalf("expected selector oneOf zero-match error, got %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"selector":{"id":1,"slug":"both"}}`)); err == nil || !strings.Contains(err.Error(), "oneOf") {
+			t.Fatalf("expected selector oneOf multi-match error, got %v", err)
+		}
+	})
+
+	t.Run("patternProperties with additionalProperties false", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {"id": {"type": "string"}},
+			"patternProperties": {"^x-": {"type": "integer"}},
+			"additionalProperties": false
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"id":"a","x-count":3}`)); err != nil {
+			t.Fatalf("valid patternProperties failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"id":"a","x-count":"bad"}`)); err == nil {
+			t.Fatalf("expected patternProperties type mismatch to fail")
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"id":"a","other":1}`)); err == nil {
+			t.Fatalf("expected unmatched property to fail additionalProperties:false")
+		}
+	})
+
+	t.Run("Draft 2020-12 prefixItems with items false", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"pair": {
+					"type": "array",
+					"prefixItems": [{"type": "string"}, {"type": "integer"}],
+					"items": false
+				}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"pair":["k",1]}`)); err != nil {
+			t.Fatalf("valid prefixItems failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"pair":["k",1,"extra"]}`)); err == nil {
+			t.Fatalf("expected extra tuple item to fail items:false")
+		}
+	})
+
+	t.Run("oneOf with pattern", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"ref": {
+					"oneOf": [
+						{"type": "string", "pattern": "^[0-9]+$"},
+						{"type": "string", "pattern": "^[a-z]+$"}
+					]
+				}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"ref":"123"}`)); err != nil {
+			t.Fatalf("valid numeric pattern failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"ref":"abc"}`)); err != nil {
+			t.Fatalf("valid alpha pattern failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"ref":"a1"}`)); err == nil {
+			t.Fatalf("expected non-matching pattern to fail oneOf")
+		}
+	})
+
+	t.Run("large integers beyond 2^53", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"snowflake": {"type": "integer"}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"snowflake":9007199254740993}`)); err != nil {
+			t.Fatalf("valid >2^53 integer failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"snowflake":9007199254740993.1}`)); err == nil {
+			t.Fatalf("expected >2^53 non-integer to fail")
+		}
+	})
+
+	t.Run("OpenAPI 3.0 nullable compatibility", func(t *testing.T) {
+		schema := json.RawMessage(`{
+			"type": "object",
+			"properties": {
+				"note": {"type": "string", "nullable": true},
+				"mode": {"type": "string", "enum": ["a", "b"], "nullable": true},
+				"nullable": {"type": "boolean"}
+			}
+		}`)
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"note":null,"mode":null,"nullable":true}`)); err != nil {
+			t.Fatalf("valid OpenAPI nullable args failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"note":"ok","mode":"a","nullable":false}`)); err != nil {
+			t.Fatalf("valid non-null OpenAPI args failed: %v", err)
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"note":123}`)); err == nil {
+			t.Fatalf("expected integer for nullable string to fail")
+		}
+		if err := validateToolArgsSchema(schema, json.RawMessage(`{"nullable":"yes"}`)); err == nil {
+			t.Fatalf("expected string for property literally named nullable to fail boolean check")
+		}
+	})
+
+	t.Run("parseToolCalls wraps schema errors as errInvalidToolCall", func(t *testing.T) {
+		specs := parseToolSpecs(json.RawMessage(`[{
+			"type":"function",
+			"function":{
+				"name":"search",
+				"parameters":{
+					"type":"object",
+					"properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":50}},
+					"required":["query"]
+				}
+			}
+		}]`))
+		_, matched, err := parseToolCalls(`{"capy_tool_call":{"name":"search","arguments":{"query":"go","limit":100}}}`, specs)
+		if !matched || !errors.Is(err, errInvalidToolCall) || !strings.Contains(err.Error(), "/properties/limit") {
+			t.Fatalf("matched=%v err=%v, want errInvalidToolCall mentioning /properties/limit", matched, err)
+		}
+	})
 }

@@ -1183,6 +1183,18 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	if res != nil {
 		instrSig, systemSig = res.InstrSig, res.SystemSig
 	}
+	// Pin the stored jam before exposing its snapshot to this exchange.
+	// Register releases before the stream/turn finalizers.
+	sess, release := s.sess.lookup(key, true)
+	if release != nil {
+		defer release()
+	}
+	var releaseFresh func()
+	defer func() {
+		if releaseFresh != nil {
+			releaseFresh()
+		}
+	}()
 	var rtCancel context.CancelFunc
 	var jamCh chan string
 	var rtReady chan bool
@@ -1312,7 +1324,6 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 		s.collectTurnCache(acc, jwt, org, jamID, key, reqID, collectFresh, collectBefore, collectGapMs, start, knownUsage, affinityKey)
 	}()
-	sess := s.sess.get(key)
 	rotateReason := s.sess.consumeRotate(key)
 	if rotateReason != "" {
 		log.Printf("chat: jam rebuild reason=context_rotate(%s) session=%s", rotateReason, key)
@@ -1426,8 +1437,6 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				log.Printf("chat: jam rebuild reason=model_changed session=%s old=%s new=%s", key, sess.model, model)
 			case sess.systemSig != "" && sess.systemSig != systemSig && sysAction == "rebuild":
 				// Already logged above; keep trace flag.
-			case sess.uid != acc.UID:
-				log.Printf("chat: jam rebuild reason=account_changed session=%s", key)
 			}
 		}
 		fullDirective := directive
@@ -1512,6 +1521,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			systemSig:  systemSig,
 			userCount:  userCount,
 			lastReqSig: lastReqSig,
+		}
+		// A fresh ID is private until rebind publishes it to the store.
+		if key != "" {
+			s.sess.mu.Lock()
+			releaseFresh = s.sess.holdLocked(evictedSession{jamID, org, acc.UID})
+			s.sess.mu.Unlock()
 		}
 		s.sess.rebind(key, sess)
 		s.sess.updateCursor(key, cursor)
